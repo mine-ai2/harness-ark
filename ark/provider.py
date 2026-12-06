@@ -11,10 +11,10 @@ import json
 from typing import Any, AsyncIterator, Iterable, Protocol
 
 import anthropic
-import httpx
 from google import genai
 from google.genai import types as gtypes
 from openai import AsyncOpenAI
+from openai import Timeout as OpenAITimeout
 
 from .types import (
     AssistantText,
@@ -368,8 +368,11 @@ def _translate(event: Any, state: _State, model: str = "") -> Iterable[ProviderE
 DEFAULT_READ_TIMEOUT_SECONDS = 120.0
 
 
-def provider_timeout(read_timeout_seconds: float | None = None) -> httpx.Timeout:
-    return httpx.Timeout(
+def provider_timeout(read_timeout_seconds: float | None = None) -> OpenAITimeout:
+    # The SDK's own Timeout, not httpx.Timeout: openai 3.x moved to httpx2 and
+    # rejects an httpx.Timeout at client construction; `openai.Timeout` is the
+    # right class on both lines of the SDK.
+    return OpenAITimeout(
         connect=10.0,
         read=float(read_timeout_seconds or DEFAULT_READ_TIMEOUT_SECONDS),
         write=30.0,

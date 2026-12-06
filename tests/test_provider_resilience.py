@@ -5,8 +5,8 @@ reported as `truncated` instead of silently becoming `{}`."""
 import json
 from types import SimpleNamespace as ns
 
-import httpx
 import pytest
+from openai import Timeout
 
 from ark import config
 from ark.provider import (
@@ -27,7 +27,7 @@ from ark.types import ToolCallEvent
 
 def test_default_timeout_is_120s_read_with_tight_connect():
     t = provider_timeout()
-    assert t == httpx.Timeout(connect=10.0, read=120.0, write=30.0, pool=10.0)
+    assert t == Timeout(connect=10.0, read=120.0, write=30.0, pool=10.0)
     assert DEFAULT_READ_TIMEOUT_SECONDS == 120.0
 
 
@@ -39,7 +39,7 @@ def test_clients_carry_the_default_timeout(cls):
 @pytest.mark.parametrize("provider_type", ["openai", "openrouter"])
 def test_configured_read_timeout_reaches_the_client(provider_type):
     p = make_provider(provider_type, api_key="k", read_timeout_seconds=45)
-    assert p._client.timeout == httpx.Timeout(connect=10.0, read=45.0, write=30.0, pool=10.0)
+    assert p._client.timeout == Timeout(connect=10.0, read=45.0, write=30.0, pool=10.0)
 
 
 @pytest.mark.parametrize("provider_type", ["anthropic", "google"])
