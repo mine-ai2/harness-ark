@@ -82,6 +82,42 @@ check(
     "callee concurrency must be deploy-${{ inputs.environment }}, cancel-in-progress: false",
 )
 
+# Every variable render-config.sh substitutes must reach deploy-remote.sh
+# through the one "Run remote deploy" step. An optional one that is not
+# forwarded renders as "" and the deploy stays green with the feature off
+# (web search, mine-capstone#1422), so nothing else would notice.
+steps = {s.get("name"): s for s in deploy.get("steps", []) if isinstance(s, dict)}
+remote = steps.get("Run remote deploy", {})
+from_secrets = {k for k, v in remote.get("env", {}).items() if "secrets." in str(v)}
+forwarded = set(re.findall(r"printf '%s=%s\\n' (\w+) ", remote.get("run", "")))
+check(
+    from_secrets == forwarded,
+    f"Run remote deploy: env secrets {sorted(from_secrets)} != lines written to deploy.env {sorted(forwarded)}",
+)
+render = (ROOT / "deploy" / "render-config.sh").read_text()
+
+
+def bash_array(name):
+    match = re.search(rf"^{name}=\(\n(.*?)^\)", render, re.S | re.M)
+    check(match is not None, f"render-config.sh: {name} array not found")
+    return set(match.group(1).split()) if match else set()
+
+
+# ARK_HOST / ARK_PORT default inside deploy-remote.sh; SEARCH_WEB_PROVIDER is
+# derived by render-config.sh from whichever search key is present.
+required = bash_array("REQUIRED_VARS") - {"ARK_HOST", "ARK_PORT"}
+optional = bash_array("OPTIONAL_VARS") - {"SEARCH_WEB_PROVIDER"}
+check(
+    (required | optional) <= forwarded,
+    f"render-config.sh variables not forwarded by talos-deploy-env.yml: {sorted((required | optional) - forwarded)}",
+)
+preflight_env = set(steps.get("Check environment configuration", {}).get("env", {}))
+check(required <= preflight_env, f"preflight does not check: {sorted(required - preflight_env)}")
+check(
+    not (optional & preflight_env),
+    f"preflight must not require optional secrets: {sorted(optional & preflight_env)}",
+)
+
 if failures:
     for message in failures:
         print(f"FAIL: {message}", file=sys.stderr)
