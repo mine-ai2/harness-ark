@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased — configurable tool-loop ceiling (mine-capstone#1423)
+
+- **`agents.<name>.max_iterations`** (default `16`) replaces the hard-coded
+  per-turn tool-loop ceiling; **`agents.<name>.max_iterations_ceiling`**
+  (default `64`) bounds what a session may ask for. The Talos deploy
+  template sets `32` / `64`.
+- **Session `metadata.max_iterations`** is honoured like `effort`: a
+  positive integer only ever RAISES the configured value, clamped to the
+  agent's ceiling; anything else is ignored. `effort: high` (32) keeps
+  working — the turn takes the largest of the three, under the ceiling.
+- **`done.iterations` / `done.max_iterations`**: every terminal `done`
+  (plain-text end, `max_iterations`, classified error, `stop`) now reports
+  the provider calls the turn made and the ceiling it ran under, so clients
+  can render "stopped at the tool-step limit (N)". Additive keys.
+- `GET /health` → `"features": ["mid_turn_input", "max_iterations_override"]`.
+  `deploy/scripts/smoke.sh` already tolerates additive features (PR #25); a
+  test now pins that against the new body.
+
 ## Unreleased — mid-turn input
 
 - **`user_message` while a turn runs is injected, not a second turn.** The
@@ -19,6 +37,36 @@
   turn boundary.
 - `GET /health` → `{"ok": true, "features": ["mid_turn_input"]}`; the CLI
   viewer prints delivered / undelivered mid-turn messages.
+
+## Unreleased — provider resilience (mine-capstone#1413)
+
+- **`upstream_unavailable`** joins the classified provider error codes:
+  5xx, connection errors, read timeouts and OpenRouter's "Upstream idle
+  timeout exceeded" / "Provider returned error" envelopes (never a 4xx).
+  Like `rate_limit`, it is retried after 2 / 5 / 15 s when it arrives
+  before anything has streamed; once output has streamed there is no retry.
+- **Partial text survives a mid-stream failure**: the text already
+  streamed is saved as `AssistantText` before the `RunError` row.
+- **Read timeout**: the OpenAI / OpenRouter clients use
+  `httpx.Timeout(connect=10, read=120, write=30, pool=10)` instead of the
+  SDK's 600 s; `providers.<name>.read_timeout_seconds` overrides the read
+  leg.
+- **Truncated tool calls are not executed**: argument JSON cut off by the
+  output limit yields `tool_call {…, "truncated": true}` and an error
+  `tool_result` ("arguments truncated by the output limit — retry with a
+  smaller call") instead of running the tool with `{}`.
+
+## Unreleased — web-search key plumbing + readiness
+
+- **Deploys can carry a search key** (mine-capstone#1422). The config
+  template renders `tools.search_web` / `tools.brave_search` /
+  `tools.tavily` from the optional `BRAVE_SEARCH_API_KEY` /
+  `TAVILY_API_KEY` environment secrets; `render-config.sh` gains
+  `OPTIONAL_VARS` (unset → `""`, feature off, deploy green) and picks the
+  provider from the key that is present. Owner step in `deploy/README.md`.
+- **`GET /tools/readiness`** (authenticated) →
+  `{"search_web": {"configured": bool, "provider": str}}` — config only, no
+  network call, never the key. `/health` is unchanged.
 
 ## Unreleased — context efficiency: named blocks, tool-result elision, prompt caching
 
@@ -51,6 +99,26 @@ have.
   `turn_usage` wire events, and the CLI's usage line (`% cached`).
 - kimi-k3 added to the context-window table (256k).
 
+## Unreleased — proxy-skill schema fixes
+
+- **`@tool` understands PEP 604 unions** (mine-capstone#1419).
+  `_hint_to_schema` only unwrapped `typing.Union`, so `X | None` fell through
+  to `string`: `mineai_call_tool.options` is now `object` and
+  `mineai_list_tools.names` is `array` (`items: string` — a scalar element
+  type is declared). Bare `list` / `dict` hints map to `array` / `object`.
+- **Tool descriptions are the whole docstring**, not its first paragraph, so
+  the guidance after the summary reaches the model (`remediation`,
+  `retryable`, `replayed`, `_compaction`, `options.full`).
+  `@tool(description="…")` overrides the docstring. The two proxy docstrings
+  were rewritten as model-facing instructions: `mineai_call_tool` 107 → 693
+  bytes, `mineai_list_tools` 94 → 319 bytes.
+- **Honest `agent_image.attached`.** Only the Anthropic translator carries
+  `ToolResult.images`; on OpenRouter / OpenAI / Google the image was dropped
+  while the result said `attached: true`. `ark.provider.
+  carries_tool_result_images(provider_type)` states which paths carry
+  images; the proxy skill now skips the fetch on the others and returns
+  `agent_image: {attached: false, note: "<one-line reason>"}`.
+
 ## Unreleased — share_with_client no longer poisons the conversation
 
 `share_with_client` appends its `SharedFile` row from inside the tool call,
@@ -76,6 +144,29 @@ because retrying identical input can never help. It is matched after
 also unwrapped from the provider's stringified JSON body, so clients surface
 the human sentence instead of `Error code: 400 - {'error': {...}}`.
 
+## Unreleased — Talos persona: finish-or-ask, truth from tool results, identity
+
+- `deploy/agents/talos/session_context.md` rewritten (mine-capstone#1420,
+  owner decisions T3 / T7), 2,535 → 4,550 bytes:
+  - **Identity** — "Talos, built by MineAI"; never name the underlying model
+    or its vendor; asked directly: "a hosted model MineAI selects".
+  - **Finish or ask** — every turn ends in exactly one of three ways: the
+    result, a question (`chat.ask_user` when present), or writes parked for
+    approval. Never on a promise ("Let me…").
+  - **Truth from tool results** — a write is done only when a tool result
+    says so; quote the id.
+  - **Errors** — read `error.message` / `error.remediation`, correct once,
+    else ask; never repeat a denied or identical failing call.
+  - **Numbers** — totals via `run_command`, showing the rows.
+  - **Uploads** — read the bytes (`list_uploads`, `read_file`, `openpyxl`,
+    `pypdf`) before answering; never guess from a file name.
+  - The `run_command` foreground rule (mine-capstone#1418).
+  - Kept: the working-directory, `share_with_client`, documents,
+    `embed_block` and MineAI-tools sections.
+- `tests/test_talos_persona.py` pins the rules and the kept lines.
+- Applies on the next deploy (the file is copied to
+  `~/.ark/agents/talos/`); sessions pick it up on their next turn.
+
 ## Unreleased — one file root for project sessions + document libraries
 
 Tool execution in a **project-bound session** now runs in the PROJECT ROOT
@@ -97,6 +188,24 @@ successfully.
 `run_command` and hand them over with `share_with_client`. Talos's
 `session_context.md` documents the project-root file home, the document
 libraries, and the verbatim-`embed_block` norm.
+
+## Unreleased — `run_command` detach prevention
+
+- **`run_command` refuses commands that detach** (mine-capstone#1418). A
+  detached loop outlived its turn by 13 minutes in production and ignored
+  `stop`, because `stop` signals the command's process group and `setsid`
+  leaves it. Before spawning, the command is scanned (`ark/shell_guard.py`)
+  and rejected with a teaching `ToolError` when it uses `setsid`, `nohup`,
+  `disown`, `screen`, `tmux`, `systemd-run`, `crontab` or `at` as a command
+  (also by path, behind `sudo` / `env` / `timeout` / `xargs`, inside
+  `sh -c '…'`, `eval` or a here-doc fed to a shell), or a background `&`
+  that is not reaped by a later top-level `wait`.
+- Still allowed: `&&`, `|&`, `2>&1`, `>&2`, `&>`, `&` inside quotes,
+  arithmetic `$(( a & b ))`, here-doc bodies fed to non-shell programs, and
+  the parallel idiom `a & b & wait`.
+- The scan is a guard against model habits, not a sandbox: a script written
+  to disk and then run is not inspected (cgroup kill is mine-capstone#1434).
+  Rules and examples: `docs/tools.md`.
 
 ## Unreleased — advisory per-session model/effort overrides
 

@@ -190,6 +190,11 @@ class ToolCallEvent:
     name: str
     input: dict[str, Any]
     thought_signature: bytes | None = None  # see ToolCall.thought_signature
+    # The provider's argument JSON was cut off by the output limit
+    # (mine-capstone#1413): `input` is `{}` because nothing parseable
+    # arrived. The turn loop answers with an error tool result instead of
+    # executing the tool with empty arguments.
+    truncated: bool = False
 
 
 @dataclass
@@ -209,9 +214,16 @@ class AssistantTurnEnd:
 
 @dataclass
 class RunEnd:
-    """End of the whole run loop (no more tool calls — the agent is done)."""
+    """End of the whole run loop (no more tool calls — the agent is done).
+
+    `iterations` is the number of provider calls the turn made and
+    `max_iterations` the effective ceiling it ran under (mine-capstone#1423);
+    both ride the terminal `done` frame so a client can say "stopped at the
+    tool-step limit (N)" instead of ending silently."""
 
     stop_reason: str | None = None
+    iterations: int | None = None
+    max_iterations: int | None = None
 
 
 @dataclass

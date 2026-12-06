@@ -65,8 +65,11 @@ def create_app(config: Config) -> FastAPI:
     def health():
         # `features` lets clients detect optional protocol capabilities
         # without version sniffing (mid_turn_input: a user_message sent
-        # while a turn runs is injected into it — see docs/sessions.md).
-        return {"ok": True, "features": ["mid_turn_input"]}
+        # while a turn runs is injected into it; max_iterations_override:
+        # session metadata `max_iterations` raises the tool-loop ceiling and
+        # `done` carries `iterations` / `max_iterations` — see
+        # docs/sessions.md). Additive: clients must ignore unknown entries.
+        return {"ok": True, "features": list(HEALTH_FEATURES)}
 
     @app.get("/agents")
     def list_agents():
@@ -137,6 +140,14 @@ def create_app(config: Config) -> FastAPI:
                 (name, int(seconds)),
             )
         return {"ok": True}
+
+    @app.get("/tools/readiness")
+    def tools_readiness():
+        # Authenticated (unlike /health): which built-in tools have the
+        # deploy-time config they need, so an operator console can show it
+        # without spending a real call. Booleans and provider names only —
+        # never a key. Additive: clients treat a 404 as "older build".
+        return {"search_web": tools.search_web_readiness(config.tools)}
 
     @app.get("/agents/{name}/crons/{cron_id}/sessions")
     def list_cron_fires(name: str, cron_id: str, limit: int = 20):
@@ -931,6 +942,11 @@ def create_app(config: Config) -> FastAPI:
             broker.unsubscribe_all(queue)
 
     return app
+
+
+# Optional protocol capabilities advertised on GET /health. Append only —
+# deployed clients (mine-capstone's bridge) feature-detect on these names.
+HEALTH_FEATURES: tuple[str, ...] = ("mid_turn_input", "max_iterations_override")
 
 
 def _check_bearer(header: str, expected: str) -> bool:

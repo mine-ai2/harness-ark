@@ -244,12 +244,22 @@ def _handle_event(ui: _Ui, evt: dict) -> None:
             ui.error_line(f"[rate limited by provider — try again shortly. {msg[:120]}]")
         elif code == "auth":
             ui.error_line(f"[auth failure — check your provider API key. {msg[:120]}]")
+        elif code == "upstream_unavailable":
+            ui.error_line(
+                f"[provider unavailable — retried and gave up; try again shortly. {msg[:120]}]"
+            )
         else:
             ui.error_line(f"[server error: {msg}]")
     elif t == "user_message_injected":
         ui.note_line(f"[↳ delivered mid-turn: {_truncate(evt.get('text') or '', 80)}]")
         ui.status("thinking")
     elif t == "done":
+        if evt.get("stop_reason") == "max_iterations":
+            limit = evt.get("max_iterations")
+            where = f" ({limit})" if limit else ""
+            ui.note_line(
+                f"[stopped at the tool-step limit{where} — send a message to continue]"
+            )
         for left in evt.get("undelivered") or []:
             ui.note_line(f"[not delivered this turn: {_truncate(left.get('text') or '', 80)}]")
         ui.done()
