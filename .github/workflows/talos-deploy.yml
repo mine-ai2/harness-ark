@@ -13,7 +13,9 @@
 # ARK_AUTH_SECRET, OPENAI_API_KEY, OPENROUTER_API_KEY, MINEAI_GATEWAY_URL,
 # MINEAI_GATEWAY_SECRET) and variables (DEPLOY_HOST, DEPLOY_USER,
 # DEPLOY_DOMAIN, SSH_KNOWN_HOSTS); deploy/scripts/provision.sh prints the
-# commands that set them.
+# commands that set them. Optional per environment: secret TAVILY_API_KEY
+# or BRAVE_SEARCH_API_KEY (web search, mine-capstone#1422; see
+# deploy/README.md "Web search"). A deploy without one stays green.
 # Remote-side logic lives in deploy/deploy-remote.sh, which ships with the
 # rsync so runner and remote can never version-skew.
 name: talos-deploy

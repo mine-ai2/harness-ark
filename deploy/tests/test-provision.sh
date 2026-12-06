@@ -112,6 +112,9 @@ expect_output "acme --dry-run" \
     "mine-capstone environment prod-acme" "OPENROUTER_API_KEY" \
     "HARNESS_ARK_SECRET" "HARNESS_GATEWAY_SECRET" 'HARNESS_ARK_URL="https://harness-acme.mine.ai"' \
     "dry run: nothing created"
+# The optional web-search key (mine-capstone#1422) is offered, per environment.
+expect_output "acme --dry-run" \
+    "gh secret set TAVILY_API_KEY        --repo mine-ai2/harness-ark --env production-acme   # optional: web search (or BRAVE_SEARCH_API_KEY)"
 acme_out="$out"
 
 expect_ok "PROVISION_DRY_RUN=1 acme" PROVISION_DRY_RUN=1 "$PROVISION" acme
