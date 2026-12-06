@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sqlite3
 import time
 import uuid
@@ -34,6 +35,7 @@ from .types import (
     ToolResultEvent,
     TurnMetrics,
     TurnUsageEvent,
+    UserMessageInjected,
     UserText,
     message_from_row,
     message_to_row,
@@ -45,17 +47,32 @@ from .types import (
 # ---------------------------------------------------------------------------
 
 
-def make_provider(provider_type: str, *, api_key: str, base_url: str | None = None) -> Provider:
+def make_provider(
+    provider_type: str,
+    *,
+    api_key: str,
+    base_url: str | None = None,
+    read_timeout_seconds: float | None = None,
+) -> Provider:
+    """`read_timeout_seconds` (providers.<name>.read_timeout_seconds, default
+    120) reaches the OpenAI-compatible clients; the Anthropic and Google
+    adapters keep their SDK defaults."""
     if provider_type == "anthropic":
         return AnthropicProvider(api_key=api_key, base_url=base_url)
     if provider_type == "openai":
         from .provider import OpenAIProvider
 
-        return OpenAIProvider(api_key=api_key, base_url=base_url)
+        return OpenAIProvider(
+            api_key=api_key, base_url=base_url,
+            read_timeout_seconds=read_timeout_seconds,
+        )
     if provider_type == "openrouter":
         from .provider import OpenRouterProvider
 
-        return OpenRouterProvider(api_key=api_key, base_url=base_url)
+        return OpenRouterProvider(
+            api_key=api_key, base_url=base_url,
+            read_timeout_seconds=read_timeout_seconds,
+        )
     if provider_type == "google":
         from .provider import GoogleProvider
 
@@ -379,7 +396,11 @@ def elide_tool_results(
         return messages
     # The index of the user turn ``keep_turns`` from the end — everything at
     # or after it is protected.
-    user_indexes = [i for i, m in enumerate(messages) if isinstance(m, UserText)]
+    # Mid-turn input is NOT a turn boundary — counting it would shrink the
+    # protected tail inside the very turn that is still running.
+    user_indexes = [
+        i for i, m in enumerate(messages) if isinstance(m, UserText) and not m.mid_turn
+    ]
     protected_from = user_indexes[-keep_turns] if len(user_indexes) >= keep_turns else 0
     out: list[Message] = []
     for i, m in enumerate(messages):
@@ -445,7 +466,7 @@ def classify_provider_error(exc: Exception) -> tuple[str, str]:
     """Map a provider exception to (code, message) for client surfacing.
 
     Codes: 'context_too_long' | 'rate_limit' | 'auth' | 'bad_request' |
-    'other'. The match is intentionally loose — uses both exception class
+    'upstream_unavailable' | 'other'. The match is intentionally loose — uses both exception class
     name and message text so it works across Anthropic, OpenAI, OpenRouter
     (OpenAI-shaped), and Google without coupling to their import paths.
 
@@ -453,6 +474,12 @@ def classify_provider_error(exc: Exception) -> tuple[str, str]:
     bucket — a malformed conversation, an unsupported parameter, a rejected
     tool schema. It is worth its own code because, unlike a rate limit, it is
     OUR bug and retrying identical input can never help.
+
+    ``upstream_unavailable`` is the opposite: the provider (or the network
+    path to it) failed — a 5xx, a connection error, a read/idle timeout, an
+    overloaded upstream. Nothing about the request was wrong, so it is
+    retried like a rate limit when nothing has streamed yet
+    (mine-capstone#1413).
     """
 
     name = type(exc).__name__
@@ -497,17 +524,84 @@ def classify_provider_error(exc: Exception) -> tuple[str, str]:
         or "request was rejected" in original_low
     ):
         return "bad_request", raw
+    # Checked LAST, and never for a 4xx: OpenRouter wraps a rejected request
+    # in the same "Provider returned error" envelope as a failed upstream, and
+    # only the status tells them apart. Retrying a 4xx cannot help.
+    if _CLIENT_STATUS_RE.search(original_low):
+        return "other", raw
+    if (
+        any(k in name for k in _UPSTREAM_ERROR_NAMES)
+        or any(k in original_low for k in _UPSTREAM_ERROR_PHRASES)
+        or _UPSTREAM_STATUS_RE.search(original_low)
+    ):
+        return "upstream_unavailable", raw
     return "other", raw
+
+
+# Exception class names (substring match, across the openai / anthropic /
+# google-genai / httpx / builtin families) that mean "the provider or the
+# path to it failed", never "our request was wrong".
+_UPSTREAM_ERROR_NAMES = (
+    "InternalServerError",   # openai / anthropic 5xx
+    "ServiceUnavailable",
+    "Overloaded",            # anthropic 529
+    "ServerError",           # google-genai 5xx
+    "APIConnectionError",    # openai / anthropic transport failure
+    "APITimeoutError",
+    "ReadTimeout",           # httpx
+    "ConnectTimeout",
+    "PoolTimeout",
+    "ConnectError",
+    "ReadError",
+    "RemoteProtocolError",   # peer closed mid-response
+    "TimeoutError",          # builtin / asyncio
+    "DeadlineExceeded",
+)
+# Message fragments, matched on the lowercased ORIGINAL string. "idle
+# timeout" / "provider returned error" are OpenRouter's wording for a failed
+# upstream (the two production failures behind mine-capstone#1413).
+_UPSTREAM_ERROR_PHRASES = (
+    "idle timeout",
+    "provider returned error",
+    "internal server error",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+    "overloaded",
+    "connection error",
+    "timed out",
+    "peer closed connection",
+    "incomplete chunked read",
+)
+# A 5xx status as the SDKs print it: "Error code: 502", {"code": 503},
+# {'code': 500}, "status_code: 504", "HTTP 502".
+_STATUS_PREFIX = r"(?:error code:|status code:?|status_code[=:]|[\"']code[\"']:|http)\s*"
+# 408 (request timeout) is the one 4xx that is the upstream's doing.
+_UPSTREAM_STATUS_RE = re.compile(_STATUS_PREFIX + r"(?:5\d\d|408)\b")
+_CLIENT_STATUS_RE = re.compile(_STATUS_PREFIX + r"4(?!08)\d\d\b")
+
+# Provider error classes retried before the first streamed event.
+RETRYABLE_PROVIDER_CODES = frozenset({"rate_limit", "upstream_unavailable"})
 
 
 # ---------------------------------------------------------------------------
 # Turn loop
 # ---------------------------------------------------------------------------
 
-# Backoff schedule for provider rate limits (mine-capstone#557): a 429 that
-# arrives before ANY event has streamed is retried after these sleeps; a
-# fourth strike (or any mid-stream 429) surfaces as the usual RunError.
+# Backoff schedule for transient provider failures: a 429 (mine-capstone#557)
+# or an unavailable upstream — 5xx, connection error, read/idle timeout
+# (mine-capstone#1413) — that arrives before ANY event has streamed is retried
+# after these sleeps; a fourth strike (or any mid-stream failure) surfaces as
+# the usual RunError.
 RATE_LIMIT_BACKOFF_SECONDS: tuple[float, ...] = (2.0, 5.0, 15.0)
+
+# Tool result for a call whose arguments were cut off by the output limit.
+TRUNCATED_TOOL_CALL_MESSAGE = (
+    "arguments truncated by the output limit — retry with a smaller call. "
+    "The tool was NOT executed: the argument JSON was cut off before it was "
+    "complete. Split the work into several smaller calls (fewer items or "
+    "shorter text per call)."
+)
 
 # Advisory per-session effort presets (mine-capstone#557/#568): clients may
 # put `effort: "medium" | "high"` in session-create metadata. `medium` IS
@@ -530,15 +624,40 @@ def _session_overrides(
     open-ended — OpenRouter routes `vendor/model` strings we can't
     enumerate); a bad id fails the provider call and surfaces as the usual
     RunError. Everything else → the agent's configured model. Effort: only
-    the known preset names map; anything else is ignored."""
+    the known preset names map; anything else is ignored.
+
+    `metadata.max_iterations` (mine-capstone#1423) is additive like `effort`:
+    a positive int joins the returned preset as its `max_iterations` (the
+    larger of it and the effort preset's). It can only RAISE the turn's
+    tool-loop ceiling — `_resolve_max_iterations` takes the max with the
+    agent's configured value and clamps to the agent's
+    `max_iterations_ceiling`. Anything else (bools, strings, floats, <= 0)
+    is ignored."""
     meta = session_metadata(conn, session_id)
     model = agent.model
     requested = meta.get("model")
     if isinstance(requested, str) and requested.strip():
         model = requested.strip()
     effort = meta.get("effort")
-    preset = EFFORT_PRESETS.get(effort, {}) if isinstance(effort, str) else {}
+    preset = dict(EFFORT_PRESETS.get(effort, {})) if isinstance(effort, str) else {}
+    steps = meta.get("max_iterations")
+    if isinstance(steps, int) and not isinstance(steps, bool) and steps > 0:
+        preset["max_iterations"] = max(preset.get("max_iterations", 0), steps)
     return model, preset
+
+
+def _resolve_max_iterations(
+    agent: AgentConfig, base: int | None, preset: dict[str, int]
+) -> int:
+    """The turn's effective tool-loop ceiling. `base` is the caller's explicit
+    value (tests, embedders) or None for the agent's configured
+    `max_iterations`. Session overrides (effort preset / metadata) only ever
+    raise it, and never past the agent's `max_iterations_ceiling` — the
+    ceiling bounds what a CLIENT may ask for, it never lowers the base."""
+    if base is None:
+        base = agent.max_iterations
+    ceiling = max(agent.max_iterations_ceiling, base)
+    return min(max(base, preset.get("max_iterations", 0)), ceiling)
 
 
 async def run_user_turn(
@@ -549,9 +668,13 @@ async def run_user_turn(
     session_id: str,
     user_text: str,
     provider_factory=None,
-    max_iterations: int = 16,
+    max_iterations: int | None = None,
 ) -> AsyncIterator[RuntimeEvent]:
-    """Persist the user message, then drive the model → tools → model loop."""
+    """Persist the user message, then drive the model → tools → model loop.
+
+    `max_iterations=None` (every production caller) means the agent's
+    configured `max_iterations`; see `_resolve_max_iterations` for how a
+    session may raise it."""
 
     # Late-bound default: resolve the module attribute at call time so tests
     # can inject a stub via `runtime.make_provider` (the def-time default
@@ -566,6 +689,7 @@ async def run_user_turn(
         provider_cfg.provider_type,
         api_key=provider_cfg.api_key,
         base_url=provider_cfg.base_url,
+        read_timeout_seconds=provider_cfg.read_timeout_seconds,
     )
     skills_for_session = loaded_skills(session_id)
     # Advisory per-session model/effort (mine-capstone#568): overrides come
@@ -575,7 +699,7 @@ async def run_user_turn(
     # the table.
     model, effort_preset = _session_overrides(conn, session_id, agent)
     max_output_tokens = max(agent.max_tokens or 4096, effort_preset.get("max_tokens", 0))
-    max_iterations = max(max_iterations, effort_preset.get("max_iterations", 0))
+    max_iterations = _resolve_max_iterations(agent, max_iterations, effort_preset)
     context_window = models.context_window_for(
         model, agent.max_context_tokens if model == agent.model else None
     )
@@ -605,7 +729,25 @@ async def run_user_turn(
     # Nothing is lost by excluding it: the tool's own ToolResult already
     # tells the model "shared <path> with the client (<n> bytes)".
     _llm_excluded = (SessionContext, TurnMetrics, RunError, SharedFile)
-    for _ in range(max_iterations):
+    for iteration in range(max_iterations):
+        # Provider calls this turn has started, for the terminal frame
+        # (`done.iterations`); the registry lets the stop path report it too.
+        _turn_steps[session_id] = (iteration + 1, max_iterations)
+        if iteration:
+            # Mid-turn input: messages the user sent while this turn was
+            # running join the history here — after the previous
+            # iteration's tool results, before the next provider call — so
+            # the model reads them at its next step. Only drained when a
+            # provider call follows; leftovers at turn end are reported as
+            # `done.undelivered` by run_and_publish, never silently dropped.
+            for queued in _drain_inbox(session_id):
+                append_message(
+                    conn, session_id, UserText(text=queued["text"], mid_turn=True)
+                )
+                yield UserMessageInjected(
+                    text=queued["text"],
+                    client_message_id=queued["client_message_id"],
+                )
         history = load_history(conn, session_id)
         contexts = [m for m in history if isinstance(m, SessionContext)]
         turn_messages = [m for m in history if not isinstance(m, _llm_excluded)]
@@ -623,6 +765,7 @@ async def run_user_turn(
 
         attempt = 0
         emitted_any = False
+        text_saved = False
         while True:
             try:
                 async for evt in provider.stream_turn(
@@ -668,6 +811,7 @@ async def run_user_turn(
                         last_stop_reason = evt.stop_reason
                         if turn_text:
                             append_message(conn, session_id, AssistantText(text=turn_text))
+                            text_saved = True
                         for tc in pending_tool_calls:
                             append_message(
                                 conn,
@@ -684,25 +828,43 @@ async def run_user_turn(
             except Exception as exc:  # noqa: BLE001
                 code, message = classify_provider_error(exc)
                 if (
-                    code == "rate_limit"
+                    code in RETRYABLE_PROVIDER_CODES
                     and not emitted_any
                     and attempt < len(RATE_LIMIT_BACKOFF_SECONDS)
                 ):
-                    # Provider throttled before anything reached the client
-                    # (mine-capstone#557 CP2: DO serverless 429s were failing
-                    # whole turns): absorb with backoff instead of surfacing
-                    # an error. Never retried once output has streamed — a
-                    # replayed stream would double-emit to the client.
+                    # Provider throttled or unavailable before anything
+                    # reached the client (mine-capstone#557 CP2: DO serverless
+                    # 429s; #1413: OpenRouter 5xx / "Upstream idle timeout
+                    # exceeded" were failing whole turns): absorb with backoff
+                    # instead of surfacing an error. Never retried once output
+                    # has streamed — a replayed stream would double-emit to
+                    # the client.
                     await asyncio.sleep(RATE_LIMIT_BACKOFF_SECONDS[attempt])
                     attempt += 1
                     continue
+                if turn_text and not text_saved:
+                    # Mid-stream failure: the client already rendered this
+                    # text delta by delta. Persist it BEFORE the error row so
+                    # history (and the model's next turn) holds what the user
+                    # saw instead of losing it (mine-capstone#1413). Tool
+                    # calls from the broken stream are NOT kept — a ToolCall
+                    # without its ToolResult would poison the history.
+                    append_message(conn, session_id, AssistantText(text=turn_text))
                 append_message(conn, session_id, RunError(code=code, message=message))
                 yield RunErrorEvent(code=code, message=message)
-                yield RunEnd(stop_reason=f"error:{code}")
+                yield RunEnd(
+                    stop_reason=f"error:{code}",
+                    iterations=iteration + 1,
+                    max_iterations=max_iterations,
+                )
                 return
 
         if not pending_tool_calls:
-            yield RunEnd(stop_reason=last_stop_reason)
+            yield RunEnd(
+                stop_reason=last_stop_reason,
+                iterations=iteration + 1,
+                max_iterations=max_iterations,
+            )
             return
 
         # File tools run where the session's files actually live
@@ -721,7 +883,14 @@ async def run_user_turn(
             metadata=session_metadata(conn, session_id),
         )
         for tc in pending_tool_calls:
-            output, is_error = await tools.execute(tc.name, tc.input, ctx=ctx)
+            if tc.truncated:
+                # The output limit cut the argument JSON (mine-capstone#1413).
+                # Running the tool with `{}` fails confusingly and the model
+                # retries the same oversized call, burning iterations — say
+                # what happened instead, and never execute.
+                output, is_error = TRUNCATED_TOOL_CALL_MESSAGE, True
+            else:
+                output, is_error = await tools.execute(tc.name, tc.input, ctx=ctx)
             images = None
             if not is_error:
                 # In-band image attachments (map.satellite) become first-class
@@ -737,7 +906,11 @@ async def run_user_turn(
             )
             yield ToolResultEvent(call_id=tc.id, output=output, is_error=is_error)
 
-    yield RunEnd(stop_reason="max_iterations")
+    yield RunEnd(
+        stop_reason="max_iterations",
+        iterations=max_iterations,
+        max_iterations=max_iterations,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -747,9 +920,59 @@ async def run_user_turn(
 # session_id -> the asyncio.Task driving its in-flight turn. Registered by
 # run_and_publish itself (asyncio.current_task on entry), so every spawn
 # site — the WS handler, the scheduler — gets stop support without changes.
-# Ark has no per-session concurrency guard; if a client violates the
-# one-turn-at-a-time protocol the newest turn owns the slot.
+# A `user_message` for a session whose turn is running is queued into that
+# turn (mid-turn input, `enqueue_user_message`) — the WS handler never spawns
+# a second concurrent turn for one session. Other spawn sites (the
+# scheduler) still follow "the newest turn owns the slot".
 _active_turns: dict[str, "asyncio.Task"] = {}
+
+
+# session_id -> user messages that arrived while that session's turn was
+# running (mid-turn input). Drained by run_user_turn between tool iterations;
+# whatever is left when the turn ends is reported on the terminal frame as
+# `undelivered` and cleared — the CLIENT decides whether to send it as the
+# next turn (Ark never auto-starts one).
+_turn_inboxes: dict[str, list[dict]] = {}
+
+
+# session_id -> (provider calls started, effective max_iterations) for the
+# turn in flight (mine-capstone#1423). Written by run_user_turn at the top of
+# each iteration; read by run_and_publish's stop path, which has no RunEnd to
+# take the numbers from; cleared when the turn closes.
+_turn_steps: dict[str, tuple[int, int]] = {}
+
+
+def turn_running(session_id: str) -> bool:
+    task = _active_turns.get(session_id)
+    return task is not None and not task.done()
+
+
+def enqueue_user_message(
+    session_id: str, text: str, client_message_id: str | None = None
+) -> bool:
+    """Queue ``text`` for the session's RUNNING turn. Returns False when no
+    turn is running — the caller then starts a turn as usual (never a second
+    concurrent turn for one session)."""
+    if not turn_running(session_id):
+        return False
+    _turn_inboxes.setdefault(session_id, []).append(
+        {"client_message_id": client_message_id, "text": text}
+    )
+    return True
+
+
+def _drain_inbox(session_id: str) -> list[dict]:
+    return _turn_inboxes.pop(session_id, [])
+
+
+def _close_turn(session_id: str, task) -> list[dict]:
+    """Unregister the turn, THEN take its leftovers — in that order, with
+    no await between, so a message arriving afterwards starts a fresh turn
+    instead of landing in an inbox nobody drains."""
+    if task is not None and _active_turns.get(session_id) is task:
+        del _active_turns[session_id]
+    _turn_steps.pop(session_id, None)
+    return _drain_inbox(session_id)
 
 
 def stop_turn(session_id: str) -> bool:
@@ -786,7 +1009,11 @@ def event_to_wire(evt: RuntimeEvent | Message) -> dict:
     if isinstance(evt, AssistantTurnEnd):
         return {"type": "assistant_message", "text": evt.text}
     if isinstance(evt, ToolCallEvent):
-        return {"type": "tool_call", "id": evt.id, "name": evt.name, "input": evt.input}
+        wire = {"type": "tool_call", "id": evt.id, "name": evt.name, "input": evt.input}
+        if evt.truncated:
+            # Additive: only present on a call the loop refused to execute.
+            wire["truncated"] = True
+        return wire
     if isinstance(evt, ToolResultEvent):
         return {
             "type": "tool_result",
@@ -807,7 +1034,19 @@ def event_to_wire(evt: RuntimeEvent | Message) -> dict:
     if isinstance(evt, RunErrorEvent):
         return {"type": "error", "code": evt.code, "message": evt.message}
     if isinstance(evt, RunEnd):
-        return {"type": "done", "stop_reason": evt.stop_reason}
+        wire: dict = {"type": "done", "stop_reason": evt.stop_reason}
+        # Additive (mine-capstone#1423): present whenever the loop knows them.
+        if evt.iterations is not None:
+            wire["iterations"] = evt.iterations
+        if evt.max_iterations is not None:
+            wire["max_iterations"] = evt.max_iterations
+        return wire
+    if isinstance(evt, UserMessageInjected):
+        return {
+            "type": "user_message_injected",
+            "client_message_id": evt.client_message_id,
+            "text": evt.text,
+        }
     if is_dataclass(evt):
         return {"type": type(evt).__name__, **asdict(evt)}
     return {"type": "unknown"}
@@ -843,35 +1082,50 @@ async def run_and_publish(
             wire = event_to_wire(evt)
             wire["session_id"] = session_id
             wire["agent_name"] = agent.name
+            if isinstance(evt, RunEnd):
+                # Terminal frame: close the turn first (later messages start
+                # a new turn), then report what never reached the model.
+                undelivered = _close_turn(session_id, task)
+                if undelivered:
+                    wire["undelivered"] = undelivered
             broker.publish(session_id, wire)
     except asyncio.CancelledError:
         # Real mid-turn cancel (`stop`, mine-capstone#485): close the turn
         # with a terminal event so clients aren't left mid-stream, then let
         # the cancellation land (the task ends cancelled).
-        broker.publish(
-            session_id,
-            {
-                "type": "done",
-                "stop_reason": "stopped",
-                "stopped": True,
-                "session_id": session_id,
-                "agent_name": agent.name,
-            },
-        )
+        frame = {
+            "type": "done",
+            "stop_reason": "stopped",
+            "stopped": True,
+            "session_id": session_id,
+            "agent_name": agent.name,
+        }
+        steps = _turn_steps.get(session_id)
+        if steps is not None:
+            frame["iterations"], frame["max_iterations"] = steps
+        undelivered = _close_turn(session_id, task)
+        if undelivered:
+            frame["undelivered"] = undelivered
+        broker.publish(session_id, frame)
         raise
     except Exception as e:  # noqa: BLE001
         # run_user_turn catches provider exceptions itself; this is for anything
         # that escapes (programming errors, broker failures, etc.).
-        broker.publish(
-            session_id,
-            {
-                "type": "error",
-                "session_id": session_id,
-                "agent_name": agent.name,
-                "code": "other",
-                "message": f"{type(e).__name__}: {e}",
-            },
-        )
+        frame = {
+            "type": "error",
+            "session_id": session_id,
+            "agent_name": agent.name,
+            "code": "other",
+            "message": f"{type(e).__name__}: {e}",
+        }
+        undelivered = _close_turn(session_id, task)
+        if undelivered:
+            frame["undelivered"] = undelivered
+        broker.publish(session_id, frame)
     finally:
         if task is not None and _active_turns.get(session_id) is task:
             del _active_turns[session_id]
+            # Unreachable in practice (every exit path above closes the
+            # turn); never leave a stale inbox behind a dead turn.
+            _turn_inboxes.pop(session_id, None)
+            _turn_steps.pop(session_id, None)

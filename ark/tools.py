@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
+from .shell_guard import detach_reason
 from .types import ToolSchema
 
 if TYPE_CHECKING:
@@ -159,7 +160,22 @@ def stop_session_commands(session_id: str) -> int:
     return len(procs)
 
 
+_DETACH_TEACHING = (
+    "run_command runs in the foreground for up to 600 s and may not leave a "
+    "process behind: {reason} would detach it, so it would outlive the turn "
+    "and ignore Stop. Nothing was started. For long jobs, chunk the work into "
+    "commands that each finish (raise timeout_seconds up to 600), run parallel "
+    "steps as `a & b & wait`, or ask MineAI for a bulk tool. If the `&` is part "
+    "of a URL or an argument, quote it."
+)
+
+
 def _run_command(*, command: str, timeout_seconds: float = 60) -> str:
+    # Refuse before spawning (mine-capstone#1418): `stop` and the timeout
+    # kill the process group, which setsid/nohup/a background `&` escape.
+    reason = detach_reason(command)
+    if reason:
+        raise ToolError(_DETACH_TEACHING.format(reason=reason))
     timeout = min(float(timeout_seconds), 600)
     ctx = _context.get(None)
     session_id = ctx.session_id if ctx is not None else None
@@ -241,7 +257,12 @@ _register(
 _register(
     ToolSchema(
         name="run_command",
-        description="Run a shell command and return stdout, stderr, and exit code.",
+        description=(
+            "Run a shell command and return stdout, stderr, and exit code. "
+            "Runs in the foreground (default 60 s, max 600 s): detaching "
+            "(setsid, nohup, disown, screen, tmux, systemd-run, crontab, at, "
+            "a background `&` without `wait`) is rejected."
+        ),
         input_schema={
             "type": "object",
             "properties": {
@@ -260,11 +281,33 @@ _register(
 # ---------------------------------------------------------------------------
 
 
+# search_web provider -> the vendor block that holds its API key.
+_SEARCH_VENDOR_BLOCKS = {"brave": "brave_search", "tavily": "tavily"}
+
+
+def _search_web_provider(tools_cfg: dict) -> str:
+    search_cfg = tools_cfg.get("search_web") or {}
+    return (search_cfg.get("provider") or "brave").lower()
+
+
+def search_web_readiness(tools_cfg: dict | None) -> dict:
+    """Operator-facing readiness of `search_web` (GET /tools/readiness).
+
+    Config only — no network call, no credit spend, and never the key
+    itself: `configured` is true when the selected provider's vendor block
+    carries a non-empty `api_key`.
+    """
+    tools_cfg = tools_cfg or {}
+    provider = _search_web_provider(tools_cfg)
+    block = _SEARCH_VENDOR_BLOCKS.get(provider)
+    api_key = (tools_cfg.get(block) or {}).get("api_key") if block else None
+    return {"configured": bool(api_key), "provider": provider}
+
+
 async def _search_web(*, query: str, count: int = 10) -> str:
     ctx = current_context()
     tools_cfg = ctx.config.tools or {}
-    search_cfg = tools_cfg.get("search_web") or {}
-    provider = (search_cfg.get("provider") or "brave").lower()
+    provider = _search_web_provider(tools_cfg)
     if provider == "brave":
         return await _search_web_brave(tools_cfg, query, count)
     if provider == "tavily":

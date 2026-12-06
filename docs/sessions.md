@@ -196,13 +196,14 @@ right session.
 | `assistant_delta` | `text` | Streaming assistant text |
 | `assistant_message` | `text` | End of one provider turn |
 | `thinking` | `delta` | Extended-thinking text (Gemini/Anthropic) |
-| `tool_call` | `id`, `name`, `input` | Model invoked a tool |
+| `tool_call` | `id`, `name`, `input`, `truncated`? | Model invoked a tool. `truncated: true` (omitted otherwise) marks a call whose arguments were cut off by the output limit — it is answered with an error result, never executed. |
 | `tool_result` | `id`, `output`, `error` | Tool returned |
 | `turn_usage` | `input_tokens`, `output_tokens`, `model`, `context_window` | Per-turn token counts (`context_window` is null if unknown). See [Usage tracking](#usage-tracking) below. |
 | `file_available` | `path`, `description`, `size` | Agent shared a file (see [files.md](files.md)) |
 | `injected_message` | `from_session_id`, `text` | Another session injected a message via `post_to_session` |
+| `user_message_injected` | `client_message_id`, `text` | A `user_message` sent while this session's turn was running was just added to the model's history (after a tool-results batch, before the next provider call). See [Mid-turn input](#mid-turn-input). |
 | `error` | `code`, `message` | Classified failure. `code` is one of `context_too_long`, `rate_limit`, `auth`, `other`. The runtime persists the same error as a `RunError` message in history. |
-| `done` | `stop_reason` | Whole run-loop finished for that session, awaiting next user input. On classified errors, `stop_reason` is `"error:<code>"`. |
+| `done` | `stop_reason`, `iterations`, `max_iterations`, `undelivered`? | Whole run-loop finished for that session, awaiting next user input. On classified errors, `stop_reason` is `"error:<code>"`; after `stop`, `stopped: true` and `stop_reason: "stopped"`; when the tool loop hit its ceiling, `stop_reason` is `"max_iterations"`. `iterations` is the number of provider calls the turn made and `max_iterations` the ceiling it ran under (so `iterations == max_iterations` on a capped turn). `undelivered` (omitted when empty) lists mid-turn messages that never reached the model: `[{"client_message_id", "text"}]`. |
 
 Every event also carries `session_id` and (except for the broad "error" case
 where the session couldn't be identified) `agent_name`.
@@ -211,11 +212,33 @@ where the session couldn't be identified) `agent_name`.
 
 | Command | Required fields | Effect |
 |---|---|---|
-| `user_message` | `session_id`, `text` | Start a new turn in that session. Multiple sessions can have turns running concurrently — events stream back tagged with their `session_id`. |
-| `stop` | `session_id` | Request cancellation (v1: no-op — see design.md §6). |
+| `user_message` | `session_id`, `text` (optional `client_message_id`: string) | No turn running → start a new turn in that session. Multiple sessions can have turns running concurrently — events stream back tagged with their `session_id`. A turn already running for the session → the message is queued INTO that turn ([Mid-turn input](#mid-turn-input)); a session never has two concurrent turns from this command. |
+| `stop` | `session_id` | Cancel the running turn: the turn publishes `done {"stopped": true}` (with `undelivered` for queued mid-turn input) and any in-flight `run_command` process group is terminated. No running turn → silent no-op. |
 
 Per-session context is **not** added over the WS — it's a REST operation
 even mid-chat. The CLI does the REST call when you type `/context ...`.
+
+### Mid-turn input
+
+A `user_message` that arrives while the session's turn is running is
+queued into that turn instead of starting another one. After each
+tool-results batch — right before the next provider call — the runtime
+drains the queue in arrival order: each message is persisted as a
+`UserText` at that point in history with `"mid_turn": true` (so `/history`
+and catch-up can tell it from a turn start, whose `mid_turn` is `false`)
+and announced with `user_message_injected`, echoing the client's
+`client_message_id`. Provider adapters fold that text
+into the same user turn as the tool results (Anthropic/Gemini) or send it
+as the next `user` message (OpenAI-compatible), so the model reads it at
+its next step.
+
+Messages still queued when the turn ends — the model answered without
+another tool call, hit `max_iterations`, errored, or was stopped — are
+**not** run automatically: the terminal `done` (or the unclassified
+`error` frame) lists them in `undelivered`, and the client decides whether
+to send them as the next turn. A message that arrives after the turn has
+closed starts a new turn as usual. `GET /health` advertises the capability
+as `mid_turn_input` in its `features` list.
 
 ### Cross-session catch-up
 
@@ -305,7 +328,7 @@ session." Compaction / summarization is a separate piece of work.
 ## Error tracking
 
 Provider exceptions are caught inside `run_user_turn`, classified into one
-of four codes, persisted as a `RunError` message, and surfaced over the WS
+of these codes, persisted as a `RunError` message, and surfaced over the WS
 as an `error` event:
 
 | Code | Triggered by |
@@ -313,7 +336,23 @@ as an `error` event:
 | `context_too_long` | "context length exceeded" / "prompt is too long" / "input is too long" from any provider |
 | `rate_limit` | 429s, "rate limit" in the message, or a `RateLimit*` exception type |
 | `auth` | 401s, "authentication" / "invalid api key" in the message, or `Authentication*` exception types |
+| `bad_request` | 400s / `BadRequest*` exception types — the provider rejected what we sent; retrying identical input cannot help |
+| `upstream_unavailable` | The provider or the path to it failed: 5xx, connection errors, read timeouts (`providers.<name>.read_timeout_seconds`), OpenRouter's "Upstream idle timeout exceeded" / "Provider returned error" (never for a 4xx) |
 | `other` | Anything else |
+
+**Transient failures are retried before the first byte.** A `rate_limit`
+or `upstream_unavailable` failure that arrives before the provider has
+streamed anything is retried after 2 s, 5 s and 15 s; the fourth failure
+surfaces as the error. Once anything has streamed there is no retry (a
+replayed stream would double-emit to clients) — instead the text already
+streamed is saved as an `AssistantText` message *before* the `RunError`
+row, so history and the model's next turn keep what the user saw.
+
+**Truncated tool calls are not executed.** When the output limit cuts a
+tool call's argument JSON, the `tool_call` event carries `truncated: true`
+(with `input: {}`), the tool does not run, and its `tool_result` is an
+error: "arguments truncated by the output limit — retry with a smaller
+call".
 
 After an error, the run loop ends with `stop_reason: "error:<code>"`. The
 session is not deleted — history is fully readable and you can attempt
@@ -331,11 +370,11 @@ and the `post_to_session` tool in [ark/tools.py](../ark/tools.py).
 
 ## Advisory model/effort overrides
 
-Two session-create metadata keys get runtime meaning (everything else in
+Three session-create metadata keys get runtime meaning (everything else in
 `metadata` stays opaque, surfaced to skills only):
 
 ```json
-{ "metadata": { "model": "moonshotai/kimi-k3", "effort": "high" } }
+{ "metadata": { "model": "moonshotai/kimi-k3", "effort": "high", "max_iterations": 48 } }
 ```
 
 - `model` — any provider model id; replaces the agent's configured model
@@ -346,6 +385,14 @@ Two session-create metadata keys get runtime meaning (everything else in
 - `effort` — `medium` (the baseline, explicit no-op) or `high` (output
   budget raised to 8192 tokens, tool-loop ceiling to 32 iterations).
   Presets only ever *raise* the agent's configured budgets.
+- `max_iterations` — a positive integer asking for a higher tool-loop
+  ceiling for this session's turns. Additive like `effort`: the turn runs
+  under the largest of the agent's configured `max_iterations`, the effort
+  preset and this value, clamped to the agent's `max_iterations_ceiling`
+  (default 64). It can never lower the configured value; non-integers and
+  values ≤ 0 are ignored. The ceiling a turn actually ran under comes back
+  as `done.max_iterations`. `GET /health` advertises the capability as
+  `max_iterations_override` in `features`.
 
 Absent or unrecognized values fall through to the agent's configuration —
 fully backward compatible; clients that send nothing are unaffected.

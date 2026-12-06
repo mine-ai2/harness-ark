@@ -14,6 +14,7 @@ import anthropic
 from google import genai
 from google.genai import types as gtypes
 from openai import AsyncOpenAI
+from openai import Timeout as OpenAITimeout
 
 from .types import (
     AssistantText,
@@ -238,6 +239,14 @@ def to_anthropic_messages(messages: list[Message]) -> list[dict[str, Any]]:
                     block["is_error"] = True
                 blocks.append(block)
                 i += 1
+            # Mid-turn input lands right after a tool-results batch: fold it
+            # into the SAME user message (tool_result blocks first, then
+            # text — the canonical shape) instead of a second consecutive
+            # user turn.
+            while i < n and isinstance(messages[i], UserText):
+                if messages[i].text:
+                    blocks.append({"type": "text", "text": messages[i].text})
+                i += 1
             out.append({"role": "user", "content": blocks})
         else:  # pragma: no cover
             raise TypeError(f"unknown message: {type(m).__name__}")
@@ -308,16 +317,12 @@ def _translate(event: Any, state: _State, model: str = "") -> Iterable[ProviderE
         # signature_delta and unknowns: ignore
     elif et == "content_block_stop":
         if state.block_type == "tool_use" and state.tool_id is not None:
-            parsed: dict[str, Any] = {}
-            if state.tool_json.strip():
-                try:
-                    parsed = json.loads(state.tool_json)
-                except json.JSONDecodeError:
-                    parsed = {}
+            parsed, truncated = _parse_tool_arguments(state.tool_json)
             yield ToolCallEvent(
                 id=state.tool_id,
                 name=state.tool_name or "",
                 input=parsed,
+                truncated=truncated,
             )
             state.tool_id = None
             state.tool_name = None
@@ -356,9 +361,52 @@ def _translate(event: Any, state: _State, model: str = "") -> Iterable[ProviderE
 # ---------------------------------------------------------------------------
 
 
+# Default read timeout for the OpenAI-compatible clients, in seconds
+# (mine-capstone#1413). The SDK default is 600 s, so a stalled upstream held a
+# turn for ten minutes; 120 s between chunks is generous for a healthy stream
+# (OpenRouter sends keep-alive comments while a model thinks).
+DEFAULT_READ_TIMEOUT_SECONDS = 120.0
+
+
+def provider_timeout(read_timeout_seconds: float | None = None) -> OpenAITimeout:
+    # The SDK's own Timeout, not httpx.Timeout: openai 3.x moved to httpx2 and
+    # rejects an httpx.Timeout at client construction; `openai.Timeout` is the
+    # right class on both lines of the SDK.
+    return OpenAITimeout(
+        connect=10.0,
+        read=float(read_timeout_seconds or DEFAULT_READ_TIMEOUT_SECONDS),
+        write=30.0,
+        pool=10.0,
+    )
+
+
+def _parse_tool_arguments(raw: str) -> tuple[dict[str, Any], bool]:
+    """Parse a streamed tool call's argument JSON → (arguments, truncated).
+
+    Empty arguments are a legitimate no-argument call. Text that does not
+    parse means the stream was cut mid-arguments (the output limit, in
+    practice): report it as truncated so the turn loop refuses to execute the
+    tool with `{}` (mine-capstone#1413)."""
+    if not raw.strip():
+        return {}, False
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}, True
+    return parsed, False
+
+
 class OpenAIProvider:
-    def __init__(self, api_key: str, base_url: str | None = None) -> None:
-        kwargs: dict[str, Any] = {"api_key": api_key}
+    def __init__(
+        self,
+        api_key: str,
+        base_url: str | None = None,
+        read_timeout_seconds: float | None = None,
+    ) -> None:
+        kwargs: dict[str, Any] = {
+            "api_key": api_key,
+            "timeout": provider_timeout(read_timeout_seconds),
+        }
         if base_url:
             kwargs["base_url"] = base_url
         self._client = AsyncOpenAI(**kwargs)
@@ -413,8 +461,17 @@ class OpenRouterProvider(OpenAIProvider):
 
     DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
 
-    def __init__(self, api_key: str, base_url: str | None = None) -> None:
-        super().__init__(api_key=api_key, base_url=base_url or self.DEFAULT_BASE_URL)
+    def __init__(
+        self,
+        api_key: str,
+        base_url: str | None = None,
+        read_timeout_seconds: float | None = None,
+    ) -> None:
+        super().__init__(
+            api_key=api_key,
+            base_url=base_url or self.DEFAULT_BASE_URL,
+            read_timeout_seconds=read_timeout_seconds,
+        )
 
     def _prepare_messages(
         self, system: str, messages: list[Message], *, model: str,
@@ -459,7 +516,10 @@ def _mark_openrouter_cache(api_messages: list[dict[str, Any]]) -> None:
 
 
 def to_openai_messages(system: str, messages: list[Message]) -> list[dict[str, Any]]:
-    """Fold flat messages into OpenAI chat-completions shape."""
+    """Fold flat messages into OpenAI chat-completions shape.
+
+    Mid-turn input (a UserText right after `tool` messages) needs no folding:
+    `tool` → `user` is a legal chat-completions sequence."""
 
     out: list[dict[str, Any]] = []
     if system:
@@ -513,6 +573,19 @@ def to_openai_messages(system: str, messages: list[Message]) -> list[dict[str, A
         else:  # pragma: no cover
             raise TypeError(f"unknown message: {type(m).__name__}")
     return out
+
+
+# Provider types whose message translator carries `ToolResult.images` to the
+# model as real image blocks. `to_openai_messages` (OpenAI and OpenRouter) and
+# `to_google_contents` send a tool result's text only, so a skill must not
+# tell the model an image is attached on those paths (mine-capstone#1419).
+TOOL_RESULT_IMAGE_PROVIDER_TYPES = frozenset({"anthropic"})
+
+
+def carries_tool_result_images(provider_type: str) -> bool:
+    """True when a tool result's attached images reach the model on this
+    provider path."""
+    return provider_type in TOOL_RESULT_IMAGE_PROVIDER_TYPES
 
 
 def to_openai_tool(t: ToolSchema) -> dict[str, Any]:
@@ -579,18 +652,20 @@ async def _translate_openai_stream(stream, model: str = "") -> AsyncIterator[Pro
         if choice.finish_reason:
             stop_reason = choice.finish_reason
 
-    for idx in sorted(tool_calls):
+    ordered = sorted(tool_calls)
+    for idx in ordered:
         slot = tool_calls[idx]
-        parsed: dict[str, Any] = {}
-        if slot["args"].strip():
-            try:
-                parsed = json.loads(slot["args"])
-            except json.JSONDecodeError:
-                parsed = {}
+        parsed, truncated = _parse_tool_arguments(slot["args"])
+        # A `length` finish means the output limit cut the stream while the
+        # LAST tool call was being written; if no argument bytes arrived at
+        # all there is nothing to fail parsing, but it is the same truncation.
+        if stop_reason == "length" and idx == ordered[-1] and not slot["args"].strip():
+            truncated = True
         yield ToolCallEvent(
             id=slot["id"] or f"call_{idx}",
             name=slot["name"] or "",
             input=parsed,
+            truncated=truncated,
         )
     yield TurnUsageEvent(
         input_tokens=input_tokens, output_tokens=output_tokens, model=model,
@@ -720,6 +795,13 @@ def to_google_contents(messages: list[Message]) -> list[Any]:
                         )
                     )
                 )
+                i += 1
+            # Mid-turn input right after the results: same user Content
+            # (function_response parts, then text) — Gemini expects roles to
+            # alternate, so never a second consecutive user Content.
+            while i < n and isinstance(messages[i], UserText):
+                if messages[i].text:
+                    parts.append(gtypes.Part(text=messages[i].text))
                 i += 1
             out.append(gtypes.Content(role="user", parts=parts))
         else:  # pragma: no cover

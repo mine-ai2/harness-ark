@@ -225,6 +225,7 @@ KNOWN
 Still needed from the operator (values are never printed here; gh prompts):
   gh secret set OPENAI_API_KEY        --repo mine-ai2/harness-ark --env $GH_ENV
   gh secret set OPENROUTER_API_KEY    --repo mine-ai2/harness-ark --env $GH_ENV   # required by render-config.sh
+  gh secret set TAVILY_API_KEY        --repo mine-ai2/harness-ark --env $GH_ENV   # optional: web search (or BRAVE_SEARCH_API_KEY)
 EOF
     if ((IS_CUSTOMER)); then
         cat <<EOF
