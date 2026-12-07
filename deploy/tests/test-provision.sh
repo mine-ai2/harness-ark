@@ -675,21 +675,25 @@ add() { # add <args...>: sets $out and $rc
 matrix() { grep -E '^[[:space:]]+environment: \[' "$WF" | sed 's/^[[:space:]]*//'; }
 
 cp "$ROOT/.github/workflows/talos-deploy.yml" "$WF"
+# The cases run against the repository's real deploy list, which grows with every
+# customer: what is expected is that list plus the test slugs, not a fixed list.
+LISTED="$(matrix | sed -E 's/^environment: \[(.*)\]$/\1/')"
+[[ $LISTED == production* ]] || fail "add-deploy-env: could not read the deploy list of talos-deploy.yml: '$(matrix)'"
 reset_state
 gh_env protected
 add acme
 ((rc == 0)) || fail "add-deploy-env acme: exit $rc: $out"
-[[ $(matrix) == "environment: [production, production-acme]" ]] || fail "add-deploy-env acme: matrix is '$(matrix)'"
+[[ $(matrix) == "environment: [$LISTED, production-acme]" ]] || fail "add-deploy-env acme: matrix is '$(matrix)'"
 [[ $(diff <(grep -v 'environment: \[' "$ROOT/.github/workflows/talos-deploy.yml") <(grep -v 'environment: \[' "$WF") | wc -l) == 0 ]] \
     || fail "add-deploy-env acme: a line other than the matrix changed"
 : >"$STUB_LOG"
 add acme
 ((rc == 0)) || fail "add-deploy-env acme again: exit $rc"
 grep -q 'already in the deploy list: nothing changed' <<<"$out" || fail "add-deploy-env acme again: $out"
-[[ $(matrix) == "environment: [production, production-acme]" ]] || fail "add-deploy-env acme again: matrix changed"
+[[ $(matrix) == "environment: [$LISTED, production-acme]" ]] || fail "add-deploy-env acme again: matrix changed"
 no_calls "add-deploy-env acme again"
 add beta
-[[ $(matrix) == "environment: [production, production-acme, production-beta]" ]] || fail "add-deploy-env beta: matrix is '$(matrix)'"
+[[ $(matrix) == "environment: [$LISTED, production-acme, production-beta]" ]] || fail "add-deploy-env beta: matrix is '$(matrix)'"
 
 for state in missing no-reviewer any-branch extra-branch; do
     cp "$ROOT/.github/workflows/talos-deploy.yml" "$WF"
@@ -704,7 +708,7 @@ reset_state
 add acme --skip-env-check
 ((rc == 0)) || fail "add-deploy-env --skip-env-check: exit $rc: $out"
 no_calls "add-deploy-env --skip-env-check"
-[[ $(matrix) == "environment: [production, production-acme]" ]] || fail "add-deploy-env --skip-env-check: matrix is '$(matrix)'"
+[[ $(matrix) == "environment: [$LISTED, production-acme]" ]] || fail "add-deploy-env --skip-env-check: matrix is '$(matrix)'"
 
 for bad in "" ../x ACME acme- -acme 'acme;id' acme.example production production-acme prod-acme harness-acme dev prod "$(printf 'a%.0s' {1..52})"; do
     cp "$ROOT/.github/workflows/talos-deploy.yml" "$WF"
