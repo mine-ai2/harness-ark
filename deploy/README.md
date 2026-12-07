@@ -63,16 +63,19 @@ share **anything**:
 Each customer gets its own production harness, paired with that customer's
 mine-capstone app: Ark session/project ids stored in the app's database only
 mean something on the harness that created them, so a harness is never
-re-pointed at another app.
+re-pointed at another app. A customer's harness is created **in that
+customer's own DigitalOcean team**, next to its app, with that team's API
+token; see [A customer harness in the customer's team](#a-customer-harness-in-the-customers-team).
+`dev` and `prod` live in the main team.
 
 Resources per environment:
 
 | Resource | Name (dev shown) | Notes |
 |---|---|---|
-| Droplet | `harness-dev` | `s-2vcpu-4gb`, `ubuntu-24-04-x64`, region `nyc3`, VPC `mineai-internal` |
+| Droplet | `harness-dev` | `s-2vcpu-4gb`, `ubuntu-24-04-x64`, region `nyc3`, VPC `mineai-internal` (a customer's: its team's default network) |
 | Volume | `harness-dev-data` | 10 GiB block storage, ext4, mounted `/mnt/harness-data` |
 | Firewall | `harness-dev-fw` | inbound tcp 22 + 443 only, applied by tag |
-| DNS | `harness-dev.mine.ai` | A record in the DO-managed `mine.ai` zone, TTL 300 |
+| DNS | `harness-dev.mine.ai` | A record in the DO-managed `mine.ai` zone, TTL 300 (the zone stays in the main team, also for customers) |
 | Deploy keypair | `~/.ssh/harness-dev-deploy` | ed25519, no passphrase (CI consumes it) |
 | Tag | `harness-dev` (+ shared label `harness`) | binds firewall to droplet |
 
@@ -81,7 +84,8 @@ Cost: ~$25/mo per environment.
 ### Provision an environment
 
 Prerequisites: authenticated `doctl` and `gh`; the DO account's SSH keys
-("Main", "milo-agent") act as root break-glass.
+("Main", "milo-agent") act as root break-glass. That is `dev` and `prod`,
+in the main team. For a customer, read the next section first.
 
 ```sh
 deploy/scripts/provision.sh <dev|prod|<customer>>
@@ -130,6 +134,98 @@ Until the first deploy runs, `https://<domain>/health` returns **502 —
 this is expected**: Caddy is up (cert issuance takes 1–5 min once the DNS
 record lands; watch `journalctl -u caddy`) but ark isn't installed yet.
 The first talos-deploy run fixes that.
+
+### A customer harness in the customer's team
+
+A customer's harness is created in the customer's own DigitalOcean team, so
+that team's bill and access cover everything of that customer and nothing of
+theirs sits in the main team. The harness needs nothing from the main team's
+network: its firewall admits 22 and 443 from anywhere and it reaches its app
+over public HTTPS.
+
+```sh
+# the customer team's API token, typed without echo; never an argument
+read -rs DO_TOKEN && export DO_TOKEN
+DO_TEAM="<the team's exact name>" APP_HOST=acme.mine.ai \
+  deploy/scripts/provision.sh acme --apply-github --dry-run   # then again without --dry-run
+```
+
+What is different from `dev` and `prod`:
+
+| | `dev` / `prod` | a customer |
+|---|---|---|
+| DigitalOcean login | the saved `doctl` login | `DO_TOKEN`: every `doctl` call uses only that token, in a bare environment with an empty config, so a saved login can never be used by mistake. The token is never an argument and never printed |
+| Team check | none | the team behind the token is shown before anything is created. With `DO_TEAM` set the run stops when it differs; without it you type `yes`, which needs a terminal |
+| Network | the main team's VPC | the region's default network of the customer's team (set `DO_VPC_UUID` to choose one) |
+| Root access keys | the main team's two key ids | see below |
+| DNS record | written by the run | the `mine.ai` zone is not in the customer's team: see below |
+
+**Root access keys.** The main team's key ids do not exist in another team.
+Choose one:
+
+- `BREAK_GLASS_PUBKEY_FILES=/path/a.pub,/path/b.pub`: each **public** key file
+  is imported into the team when a key with its fingerprint is not there yet,
+  and root gets those keys. This is the equivalent of the main team's setup.
+- `BREAK_GLASS_KEYS=<ids or fingerprints>`: keys that are already in the team.
+- Neither: root gets the **deploy key** (the script imports its public half as
+  `harness-<c>-deploy`). Trade-off: there is then no separate break-glass key.
+  You still get in with the deploy key file on the machine that provisioned
+  (`ssh -i ~/.ssh/harness-<c>-deploy deploy@<ip>`, then `sudo`), or through
+  the Droplet Console in the control panel where the team offers it. This
+  adds no privilege, since the deploy user already has passwordless `sudo`.
+  The script never creates a droplet with no key at all: DigitalOcean then
+  generates a root password and emails it. cloud-init turns password login
+  off for SSH, but an emailed root credential is one more secret to look
+  after, for no benefit.
+
+**DNS.** `harness-<c>.mine.ai` is an A record in the `mine.ai` zone, which
+the main team manages. When the customer's team does not manage the zone:
+
+- with `DNS_DO_TOKEN` (an API token of the team that manages the zone) the
+  run writes the record with that token, used for the zone and nothing else;
+- without it the run does not stop: it prints the record to add
+  (`name harness-<c>  type A  value <ip>  TTL 300`).
+
+Caddy cannot get its certificate until the record resolves. Deploys connect
+to the droplet's IP, so the install itself does not wait for it, but the
+deploy job's last step (the external smoke test against the name) fails
+until the record resolves and the certificate is issued. Add the record
+before the first deploy.
+
+**`--apply-github`** (customers only). Without it the run prints the `gh`
+commands for the harness's GitHub environment, as for `dev` and `prod`. With
+it the run sets what it holds itself, each value only when it is not set
+yet: the secret `SSH_PRIVATE_KEY` (from the key file, over stdin) and the
+variables `DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_DOMAIN`, `SSH_KNOWN_HOSTS`.
+A model key (`OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `TAVILY_API_KEY`,
+`BRAVE_SEARCH_API_KEY`) that is exported when the script starts is set as a
+secret too, over stdin. Rules:
+
+- It refuses, before anything is created, unless `production-<c>` exists,
+  admits only the branch `main` and has a required reviewer. It never
+  creates or changes the environment itself: mine-capstone's
+  `scripts/provision-customer.sh` does, or use the protection commands the
+  run prints without `--apply-github`.
+- It never overwrites. An existing secret is kept. A variable that already
+  holds a different value (a rebuilt droplet) is reported with the command
+  that updates it, and left alone.
+- It never sets the pairing secrets (next section): mine-capstone's script
+  owns those.
+
+**What remains by hand** after a run with `--apply-github`: the model keys
+that were not exported, the DNS record when no `DNS_DO_TOKEN` was given, the
+pairing (done by mine-capstone's script), and the deploy list:
+
+```sh
+deploy/scripts/add-deploy-env.sh acme   # adds production-acme to the deploy-prod matrix
+python3 deploy/tests/check-talos-deploy.py
+# commit .github/workflows/talos-deploy.yml and open a PR to main
+```
+
+`add-deploy-env.sh` edits only that one line, changes nothing on a second
+run, and refuses unless `production-<c>` exists and is protected as above (a
+listed environment that does not exist is created **unprotected** by the next
+deploy run).
 
 ### Pair a customer harness with its app
 
@@ -320,7 +416,8 @@ Environments, all with deployment-branch policy `main`:
 **The `deploy-prod` matrix list in talos-deploy.yml is where a new customer
 is added**: after `provision.sh <c>`, the environment setup and the pairing
 above, a PR to `main` adds `production-<c>` to
-`strategy.matrix.environment`. The environment must already exist with its
+`strategy.matrix.environment` (`deploy/scripts/add-deploy-env.sh <c>` makes
+the edit). The environment must already exist with its
 required reviewer and branch policy `main` before that PR merges: a matrix
 name with no environment behind it makes GitHub auto-create one
 **unprotected** on the next run. (talos-test also rejects matrix entries
