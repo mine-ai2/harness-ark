@@ -136,8 +136,40 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
     return conn
 
 
+def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def _repair_fork_v5(conn: sqlite3.Connection, current: int) -> int:
+    """Reconcile a mine-ai2/harness-ark database with upstream's numbering.
+
+    Before the 2026-12 upstream sync the fork's migration 5 was
+    `sessions.metadata_json`; upstream later landed 5 = `crons.project_id`,
+    6 = `crons.max_tokens`, 7 = `sessions.metadata_json`. A fork database at
+    user_version 5 would otherwise skip `crons.project_id` and then fail
+    migration 7 with "duplicate column" on every start. Detect that shape
+    (metadata_json present, crons.project_id absent), add the two cron
+    columns and stamp 7. Any other database is left to the normal path.
+    """
+    if current != 5:
+        return current
+    if "metadata_json" not in _columns(conn, "sessions"):
+        return current
+    cron_cols = _columns(conn, "crons")
+    if "project_id" in cron_cols:
+        return current
+    statements = ["ALTER TABLE crons ADD COLUMN project_id TEXT;"]
+    if "max_tokens" not in cron_cols:
+        statements.append("ALTER TABLE crons ADD COLUMN max_tokens INTEGER;")
+    conn.executescript(
+        "BEGIN;\n" + "\n".join(statements) + "\nPRAGMA user_version = 7;\nCOMMIT;"
+    )
+    return 7
+
+
 def migrate(conn: sqlite3.Connection) -> int:
     current = conn.execute("PRAGMA user_version").fetchone()[0]
+    current = _repair_fork_v5(conn, current)
     for target, sql in MIGRATIONS:
         if target <= current:
             continue
