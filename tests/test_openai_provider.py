@@ -65,23 +65,32 @@ def test_fold_tool_result_error_prefixed():
     assert out[0]["content"].startswith("ERROR:")
 
 
-def test_tool_result_images_do_not_reach_openai_style_models():
-    """mine-capstone#1419: the OpenAI-compatible translator (OpenAI and
-    OpenRouter) sends a tool result as text only. This pins the fact the
-    `carries_tool_result_images` table states — if images are ever carried
-    here, flip the table in the same change so the proxy skill stops saying
-    `attached: false`."""
-    from ark.provider import carries_tool_result_images, to_google_contents
+def test_tool_result_images_reach_openai_style_models(tmp_path):
+    """mine-capstone#1419 inverted: since the upstream sync, a tool result's
+    image attachments reach OpenAI / OpenRouter models as a follow-up user
+    message (the `tool` role is text-only) and Gemini as inline parts."""
+    from ark.provider import to_google_contents
 
+    img = tmp_path / "x.png"
+    img.write_bytes(b"ABC")
     result = ToolResult(
-        call_id="t1", output="{}", images=[{"media_type": "image/png", "data_b64": "QUJD"}]
+        call_id="t1",
+        output="{}",
+        attachments=[{"type": "image", "path": str(img), "mime": "image/png"}],
     )
     out = to_openai_messages("", [result])
-    assert out == [{"role": "tool", "tool_call_id": "t1", "content": "{}"}]
-    assert "QUJD" not in repr(to_google_contents([result]))
-    assert carries_tool_result_images("anthropic") is True
-    for provider_type in ("openrouter", "openai", "google"):
-        assert carries_tool_result_images(provider_type) is False
+    assert out[0] == {"role": "tool", "tool_call_id": "t1", "content": "{}"}
+    assert out[1]["role"] == "user"
+    urls = [p["image_url"]["url"] for p in out[1]["content"] if p.get("type") == "image_url"]
+    assert urls == ["data:image/png;base64,QUJD"]
+    google = to_google_contents([ToolCall(id="t1", name="n", input={}), result])
+    inline = [
+        (p.inline_data.mime_type, p.inline_data.data)
+        for c in google
+        for p in c.parts
+        if getattr(p, "inline_data", None) is not None
+    ]
+    assert inline == [("image/png", b"ABC")]
 
 
 def test_tool_schema_conversion():

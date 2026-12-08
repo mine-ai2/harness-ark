@@ -109,7 +109,7 @@ class _ShareTwiceThenStop:
         self.turns = 0
         self.sent: list[list] = []
 
-    async def stream_turn(self, *, model, system, messages, tools, max_tokens=4096, prompt_caching=False):
+    async def stream_turn(self, *, model, system, messages, tools, max_tokens=4096, prompt_caching=False, speed_options=None):
         self.turns += 1
         self.sent.append(list(messages))
         if self.turns == 1:
@@ -220,9 +220,12 @@ class TestClassifyProviderError:
         )
         code, message = runtime.classify_provider_error(exc)
         assert code == "bad_request"
-        # The human sentence, not the JSON blob.
+        # The human sentence, not the JSON blob — prefixed with the exception
+        # class (upstream's enrichment: status/request id ride along when the
+        # SDK exposes them).
         assert message == (
-            "Kimi K3 tool messages need a tool/name or a preceding assistant tool call"
+            "Exception: Kimi K3 tool messages need a tool/name or a preceding "
+            "assistant tool call"
         )
 
     def test_googles_wording_also_lands_in_bad_request(self):
@@ -236,7 +239,7 @@ class TestClassifyProviderError:
             Exception("Error code: 400 - {'error': {'message': 'unsupported parameter'}}")
         )
         assert code == "bad_request"
-        assert message == "unsupported parameter"
+        assert message == "Exception: unsupported parameter"
 
     @pytest.mark.parametrize(
         "raw,expected",
@@ -260,4 +263,7 @@ class TestClassifyProviderError:
 
     def test_unparseable_text_is_returned_verbatim(self):
         raw = "something went wrong {not json"
-        assert runtime.classify_provider_error(Exception(raw)) == ("other", raw)
+        assert runtime.classify_provider_error(Exception(raw)) == (
+            "other",
+            f"Exception: {raw}",
+        )

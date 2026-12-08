@@ -31,17 +31,19 @@ def skill():
 
 
 @pytest.fixture()
-def tool_context():
+def tool_context(tmp_path):
     """Fake the runtime contextvar the dispatcher sets before tool calls."""
     ctx = SimpleNamespace(
         conn=None,
         config=SimpleNamespace(
             tools={"mineai_gateway": {"url": "https://api.example.com/", "secret": "s3cret"}}
         ),
-        agent=SimpleNamespace(name="talos"),
+        agent=SimpleNamespace(name="talos", workspace=tmp_path / "workspace"),
         session_id="ark-sess-42",
         cwd=Path("/tmp"),
         loaded_skills=set(),
+        # The runtime clears this before each tool call and drains it after.
+        pending_attachments=[],
     )
     token = ark_tools._context.set(ctx)
     yield ctx
@@ -291,7 +293,7 @@ def test_call_tool_options_passthrough(skill, tool_context, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# agent_image attachment (map.satellite → __ark_images__)
+# agent_image attachment (map.satellite → ToolResult.attachments)
 # ---------------------------------------------------------------------------
 
 
@@ -305,18 +307,18 @@ class _PngResponse:
             raise httpx.HTTPStatusError("bad", request=None, response=None)
 
 
-def _satellite_body():
+def _satellite_body(media_type="image/png"):
     return {
         "ok": True,
         "result": {
             "render_id": "r-1",
             "agent_image": {"url": "/api/agent-gateway/render-image/r-1",
-                            "media_type": "image/png"},
+                            "media_type": media_type},
         },
     }
 
 
-def test_agent_image_is_fetched_and_embedded_in_band(skill, tool_context, monkeypatch):
+def test_agent_image_is_fetched_and_attached_by_path(skill, tool_context, monkeypatch):
     seen = {}
     monkeypatch.setattr(httpx, "post", lambda *a, **k: _Response(200, _satellite_body()))
 
@@ -329,52 +331,47 @@ def test_agent_image_is_fetched_and_embedded_in_band(skill, tool_context, monkey
     out = json.loads(skill.mineai_call_tool(name="map.satellite", arguments={}))
     assert seen["url"] == "https://api.example.com/api/agent-gateway/render-image/r-1"
     assert seen["secret"] == "s3cret"
-    import base64
-
-    assert out["__ark_images__"] == [{
-        "media_type": "image/png",
-        "data_b64": base64.b64encode(b"\x89PNG-bytes").decode("ascii"),
-    }]
+    # The bytes ride as a runtime attachment, never in the text result.
+    assert "__ark_images__" not in out
     assert out["result"]["agent_image"] == {"attached": True, "media_type": "image/png"}
+    [att] = tool_context.pending_attachments
+    assert att["type"] == "image" and att["mime"] == "image/png"
+    path = Path(att["path"])
+    # Under the agent WORKSPACE (clients browse the project root, not this).
+    assert path.parent == (tool_context.agent.workspace / ".ark-tool-media").resolve()
+    assert path.suffix == ".png"
+    assert path.read_bytes() == b"\x89PNG-bytes"
 
 
-def _with_provider(tool_context, provider_type):
+@pytest.mark.parametrize("provider_type", ["anthropic", "openrouter", "openai", "google"])
+def test_agent_image_attaches_on_every_provider(
+    skill, tool_context, monkeypatch, provider_type
+):
+    """Since the upstream sync every provider path carries tool-result
+    attachments (mine-capstone#1419's `attached: false` gate is gone)."""
     tool_context.agent.provider = "main"
     tool_context.config.providers = {"main": SimpleNamespace(provider_type=provider_type)}
-
-
-def test_agent_image_attaches_on_a_provider_that_carries_images(
-    skill, tool_context, monkeypatch
-):
-    _with_provider(tool_context, "anthropic")
     monkeypatch.setattr(httpx, "post", lambda *a, **k: _Response(200, _satellite_body()))
     monkeypatch.setattr(httpx, "get", lambda *a, **k: _PngResponse())
     out = json.loads(skill.mineai_call_tool(name="map.satellite", arguments={}))
     assert out["result"]["agent_image"] == {"attached": True, "media_type": "image/png"}
-    assert len(out["__ark_images__"]) == 1
+    assert len(tool_context.pending_attachments) == 1
+    assert out["result"]["render_id"] == "r-1"  # the rest of the result is intact
 
 
-@pytest.mark.parametrize("provider_type", ["openrouter", "openai", "google"])
-def test_agent_image_is_reported_unattached_when_the_provider_cannot_carry_it(
-    skill, tool_context, monkeypatch, provider_type
-):
-    """mine-capstone#1419: the OpenRouter path drops ToolResult.images, so
-    the result must not claim `attached: true` — and the bytes are not
-    fetched at all."""
-    _with_provider(tool_context, provider_type)
-    monkeypatch.setattr(httpx, "post", lambda *a, **k: _Response(200, _satellite_body()))
+def test_unsupported_image_type_is_reported_unattached(skill, tool_context, monkeypatch):
+    monkeypatch.setattr(
+        httpx, "post", lambda *a, **k: _Response(200, _satellite_body("image/svg+xml"))
+    )
 
     def never_get(*a, **k):  # pragma: no cover — must not be called
         raise AssertionError("no image fetch expected")
 
     monkeypatch.setattr(httpx, "get", never_get)
     out = json.loads(skill.mineai_call_tool(name="map.satellite", arguments={}))
-    assert "__ark_images__" not in out
-    image = out["result"]["agent_image"]
-    assert image["attached"] is False
-    assert provider_type in image["note"] and "text only" in image["note"]
-    assert "\n" not in image["note"]  # a one-line reason
-    assert out["result"]["render_id"] == "r-1"  # the rest of the result is intact
+    assert out["result"]["agent_image"]["attached"] is False
+    assert "unsupported image type" in out["result"]["agent_image"]["note"]
+    assert tool_context.pending_attachments == []
 
 
 def test_agent_image_fetch_failure_degrades_to_text(skill, tool_context, monkeypatch):
@@ -388,6 +385,7 @@ def test_agent_image_fetch_failure_degrades_to_text(skill, tool_context, monkeyp
     assert "__ark_images__" not in out
     assert out["result"]["agent_image"]["attached"] is False
     assert "image fetch failed" in out["result"]["agent_image"]["note"]
+    assert tool_context.pending_attachments == []
 
 
 def test_results_without_agent_image_pass_through_untouched(skill, tool_context, monkeypatch):

@@ -77,15 +77,15 @@ def test_tool_results_collapse_into_one_user_message():
     ]
 
 
-def test_tool_result_images_become_anthropic_image_blocks():
+def test_tool_result_attachments_become_anthropic_image_blocks(tmp_path):
+    img = tmp_path / "x.png"
+    img.write_bytes(b"hi")
+    att = {"type": "image", "path": str(img), "mime": "image/png"}
     out = to_anthropic_messages(
         [
-            ToolResult(
-                call_id="t1",
-                output='{"ok": true}',
-                images=[{"media_type": "image/png", "data_b64": "aGk="}],
-            ),
+            ToolResult(call_id="t1", output='{"ok": true}', attachments=[att]),
             ToolResult(call_id="t2", output="plain"),
+            ToolResult(call_id="t3", output="", attachments=[att]),
         ]
     )
     blocks = out[0]["content"]
@@ -96,8 +96,11 @@ def test_tool_result_images_become_anthropic_image_blocks():
             "source": {"type": "base64", "media_type": "image/png", "data": "aGk="},
         },
     ]
-    # Image-less results keep the plain string content (cache-stable shape).
+    # Attachment-less results keep the plain string content (cache-stable shape).
     assert blocks[1]["content"] == "plain"
+    # Anthropic rejects an empty text block: an output-less media result
+    # still leads with a non-empty text part.
+    assert blocks[2]["content"][0] == {"type": "text", "text": "(media result)"}
 
 
 def test_empty_assistant_text_block_is_dropped():

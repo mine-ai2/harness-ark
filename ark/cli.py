@@ -38,18 +38,90 @@ def _headers(secret: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {secret}"}
 
 
+def _detect_local_timezone() -> str | None:
+    """Best-effort detection of the local IANA timezone name — "America/
+    Los_Angeles", "Europe/London", etc. Sent on each `user_message` frame
+    so the server's date-change marker lines up with the user's wall
+    clock, not UTC. Returns None if we can't determine it with confidence
+    (server falls back to UTC).
+
+    Approach: on macOS and most Linux distros, /etc/localtime is a
+    symlink to a file under /usr/share/zoneinfo/… or
+    /var/db/timezone/zoneinfo/…; the tail of the link path is the IANA
+    name. Fall back to the TZ env var if set."""
+    import os
+    try:
+        link = os.readlink("/etc/localtime")
+        for marker in ("/zoneinfo/", "/zoneinfo.default/"):
+            if marker in link:
+                return link.split(marker, 1)[1]
+    except OSError:
+        pass
+    tz_env = os.environ.get("TZ")
+    if tz_env and "/" in tz_env:
+        return tz_env
+    return None
+
+
 # ---------------------------------------------------------------------------
 # agents
 # ---------------------------------------------------------------------------
 
 
-def cmd_agents(_args: argparse.Namespace) -> int:
+def cmd_agents(args: argparse.Namespace) -> int:
     base_url, secret = _client_settings()
+    name = getattr(args, "name", None)
+    if name:
+        r = httpx.get(f"{base_url}/agents/{name}", headers=_headers(secret), timeout=10)
+        if r.status_code == 404:
+            print(f"unknown agent: {name}", file=sys.stderr)
+            return 1
+        r.raise_for_status()
+        _print_agent_detail(r.json())
+        return 0
     r = httpx.get(f"{base_url}/agents", headers=_headers(secret), timeout=10)
     r.raise_for_status()
     for a in r.json():
         print(f"{a['name']:20s}  {a['provider']:12s}  {a['model']}")
     return 0
+
+
+def _print_agent_detail(a: dict) -> None:
+    print(f"name:          {a['name']}")
+    print(f"provider:      {a['provider']} ({a['provider_type']})")
+    print(f"model:         {a['model']}")
+    print(f"workspace:     {a['workspace']}")
+    skills = a.get("always_loaded_skills") or []
+    if skills:
+        print(f"always-loaded: {', '.join(skills)}")
+    hb = a.get("heartbeat_seconds")
+    if hb is not None:
+        print(f"heartbeat:     {hb}s")
+    mcp_servers = a.get("mcp_servers") or []
+    if mcp_servers:
+        print("mcp_servers:")
+        for s in mcp_servers:
+            mark = " (always)" if s.get("always_loaded") else ""
+            status = "ok" if s.get("ready") else f"error: {s.get('error')}"
+            print(f"  - {s['name']}{mark}: {status} ({s.get('tool_count', 0)} tools)")
+    crons = a.get("crons") or []
+    if crons:
+        print("crons:")
+        for c in crons:
+            print(f"  - {c['id']}: {c['expr']}")
+    hints = a.get("speed_hints") or {}
+    if hints:
+        print("speed_hints (effective):")
+        for hint, opts in hints.items():
+            if opts is None:
+                print(f"  - {hint}: (disabled)")
+            elif not opts:
+                print(f"  - {hint}: (no-op)")
+            else:
+                parts = ", ".join(f"{k}={v}" for k, v in opts.items())
+                print(f"  - {hint}: {parts}")
+    else:
+        print("speed_hints:   (none — provider has no defaults and agent didn't add any)")
 
 
 # ---------------------------------------------------------------------------
@@ -85,6 +157,11 @@ def cmd_sessions(args: argparse.Namespace) -> int:
 
 
 _SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+
+
+def _fmt_ms(ms: float) -> str:
+    # Sub-second: "420ms". Seconds: "3.2s". Keeps the usage line compact.
+    return f"{ms/1000:.1f}s" if ms >= 1000 else f"{int(round(ms))}ms"
 
 
 class _Ui:
@@ -156,6 +233,8 @@ class _Ui:
         context_window: int | None,
         model: str,
         cached_input_tokens: int = 0,
+        ttft_ms: float | None = None,
+        duration_ms: float | None = None,
     ) -> None:
         """Dim per-turn token-usage indicator."""
         self._wipe_status()
@@ -172,6 +251,13 @@ class _Ui:
             msg = f"in {input_tokens:,} · out {output_tokens:,}"
         if cached_input_tokens and input_tokens:
             msg += f" · {100 * cached_input_tokens / input_tokens:.0f}% cached"
+        if ttft_ms is not None or duration_ms is not None:
+            parts: list[str] = []
+            if ttft_ms is not None:
+                parts.append(f"ttft {_fmt_ms(ttft_ms)}")
+            if duration_ms is not None:
+                parts.append(f"total {_fmt_ms(duration_ms)}")
+            msg += f" · {' / '.join(parts)}"
         if model:
             msg += f" · {model}"
         sys.stderr.write(f"\033[2m[{msg}]\033[0m\n")
@@ -225,12 +311,16 @@ def _handle_event(ui: _Ui, evt: dict) -> None:
             ui.error_line(f"[tool error: {preview}]" if preview else "[tool error]")
         ui.status("thinking")
     elif t == "turn_usage":
+        ttft = evt.get("ttft_ms")
+        dur = evt.get("duration_ms")
         ui.usage(
             int(evt.get("input_tokens", 0)),
             int(evt.get("output_tokens", 0)),
             evt.get("context_window"),
             evt.get("model") or "",
             cached_input_tokens=int(evt.get("cached_input_tokens", 0) or 0),
+            ttft_ms=float(ttft) if ttft is not None else None,
+            duration_ms=float(dur) if dur is not None else None,
         )
     elif t == "error":
         code = evt.get("code") or "other"
@@ -253,6 +343,22 @@ def _handle_event(ui: _Ui, evt: dict) -> None:
     elif t == "user_message_injected":
         ui.note_line(f"[↳ delivered mid-turn: {_truncate(evt.get('text') or '', 80)}]")
         ui.status("thinking")
+    elif t == "compaction_started":
+        reason = evt.get("reason") or ""
+        it = evt.get("input_tokens")
+        cw = evt.get("context_window")
+        pct = f" ({100 * it / cw:.0f}% full)" if it and cw else ""
+        ui.status(f"compacting session{pct}")
+        ui.error_line(f"[compaction started · reason={reason}]")
+    elif t == "compaction_completed":
+        summary = evt.get("summary") or ""
+        ui.error_line(f"[compaction completed · summary {len(summary)} chars]")
+    elif t == "compaction_failed":
+        ui.error_line(
+            f"[compaction failed: {evt.get('code','?')} — {(evt.get('message') or '')[:120]}]"
+        )
+    elif t == "compaction_skipped":
+        ui.error_line(f"[compaction skipped: {evt.get('reason','')}]")
     elif t == "done":
         if evt.get("stop_reason") == "max_iterations":
             limit = evt.get("max_iterations")
@@ -278,7 +384,13 @@ async def _upload_one(
 
 
 async def _download_shared(
-    http: httpx.AsyncClient, agent: str, path: str, dest_dir: Path
+    http: httpx.AsyncClient,
+    agent: str,
+    path: str,
+    dest_dir: Path,
+    *,
+    root: str = "workspace",
+    project_id: str | None = None,
 ) -> Path:
     dest_dir.mkdir(parents=True, exist_ok=True)
     name = Path(path).name
@@ -288,7 +400,13 @@ async def _download_shared(
     while target.exists():
         target = dest_dir / f"{Path(name).stem}-{i}{Path(name).suffix}"
         i += 1
-    async with http.stream("GET", f"/agents/{agent}/files/{path}") as r:
+    if root == "project":
+        if not project_id:
+            raise ValueError("file_available root='project' missing project_id")
+        url = f"/projects/{project_id}/files/{path}"
+    else:
+        url = f"/agents/{agent}/files/{path}"
+    async with http.stream("GET", url) as r:
         r.raise_for_status()
         with target.open("wb") as out:
             async for chunk in r.aiter_bytes(64 * 1024):
@@ -385,13 +503,20 @@ async def _chat(
                     stop.set()
                     turn_done.set()  # unblock writer so it can exit
 
+            # One-shot speed hint. `/fast <message>` or a prior `/fast` toggle
+            # tags the NEXT user_message with speed="fast", then resets. Kept
+            # non-sticky so "fast" never silently rides along turns the user
+            # didn't ask for.
+            next_speed: dict[str, str | None] = {"value": None}
+
             async def writer():
                 loop = asyncio.get_event_loop()
                 while not stop.is_set():
                     await turn_done.wait()
                     if stop.is_set():
                         return
-                    print("you> ", end="", flush=True, file=sys.stderr)
+                    prompt = "you> " if next_speed["value"] is None else f"you[{next_speed['value']}]> "
+                    print(prompt, end="", flush=True, file=sys.stderr)
                     line = await loop.run_in_executor(None, sys.stdin.readline)
                     if line == "":  # EOF
                         await ws.close()
@@ -399,7 +524,20 @@ async def _chat(
                     text = line.strip()
                     if not text:
                         continue
-                    if text.startswith("/attach "):
+                    if text == "/fast":
+                        # Toggle: re-arm for next send, or disarm if already armed.
+                        next_speed["value"] = "fast" if next_speed["value"] != "fast" else None
+                        state = "armed" if next_speed["value"] else "cleared"
+                        print(f"[/fast: {state} for next send]", file=sys.stderr)
+                        continue
+                    if text.startswith("/fast "):
+                        rest = text[len("/fast "):].strip()
+                        if not rest:
+                            print("[/fast: empty message, ignored]", file=sys.stderr)
+                            continue
+                        next_speed["value"] = "fast"
+                        text = rest  # fall through as a normal send
+                    elif text.startswith("/attach "):
                         path = Path(text[len("/attach "):].strip()).expanduser()
                         try:
                             info = await _upload_one(http, agent, session_id, path)
@@ -428,17 +566,56 @@ async def _chat(
                         except Exception as e:  # noqa: BLE001
                             print(f"[/context failed: {e}]", file=sys.stderr)
                         continue
+                    if text == "/compact" or text.startswith("/compact "):
+                        # `/compact` → server-generated summary
+                        # `/compact set: <text>` → client-supplied summary
+                        rest = text[len("/compact"):].strip()
+                        payload: dict = {}
+                        if rest.startswith("set:"):
+                            supplied = rest[len("set:"):].strip()
+                            if not supplied:
+                                print("[/compact set: empty, ignored]", file=sys.stderr)
+                                continue
+                            payload = {"summary": supplied}
+                        elif rest:
+                            print(
+                                "[/compact: unrecognized form. Use `/compact` or "
+                                "`/compact set: <your summary text>`]",
+                                file=sys.stderr,
+                            )
+                            continue
+                        try:
+                            # Lifecycle events land on the WS naturally — the
+                            # UI prints them via _handle_event. This just needs
+                            # to be a fire-and-await (long timeout because the
+                            # summarizer call is a full provider round-trip).
+                            cr = await http.post(
+                                f"/agents/{agent}/sessions/{session_id}/compact",
+                                json=payload,
+                                timeout=300,
+                            )
+                            if cr.status_code >= 400:
+                                print(
+                                    f"[/compact failed: {cr.status_code} {cr.text[:200]}]",
+                                    file=sys.stderr,
+                                )
+                        except Exception as e:  # noqa: BLE001
+                            print(f"[/compact failed: {e}]", file=sys.stderr)
+                        continue
                     turn_done.clear()
                     ui.status("thinking")
-                    await ws.send(
-                        json.dumps(
-                            {
-                                "type": "user_message",
-                                "session_id": session_id,
-                                "text": text,
-                            }
-                        )
-                    )
+                    frame: dict[str, Any] = {
+                        "type": "user_message",
+                        "session_id": session_id,
+                        "text": text,
+                    }
+                    local_tz = _detect_local_timezone()
+                    if local_tz:
+                        frame["timezone"] = local_tz
+                    if next_speed["value"] is not None:
+                        frame["speed"] = next_speed["value"]
+                        next_speed["value"] = None  # one-shot: clear after send
+                    await ws.send(json.dumps(frame))
 
             await asyncio.gather(reader(), writer())
     return 0
@@ -454,8 +631,12 @@ async def _on_file_available(
     path = evt.get("path", "")
     size = evt.get("size", 0)
     desc = evt.get("description", "")
+    root = evt.get("root", "workspace")
+    project_id = evt.get("project_id")
     try:
-        local = await _download_shared(http, agent, path, dl_dir)
+        local = await _download_shared(
+            http, agent, path, dl_dir, root=root, project_id=project_id,
+        )
         suffix = f" — {desc}" if desc else ""
         ui.error_line(f"[agent shared {path} ({size} bytes) → {local}{suffix}]")
     except Exception as e:  # noqa: BLE001
@@ -543,18 +724,24 @@ def cmd_cron_list(args: argparse.Namespace) -> int:
         return 0
     for c in rows:
         status = "" if c["enabled"] else " [disabled]"
+        # Project attribution (server returns project_id + project_name).
+        proj = ""
+        if c.get("project_id"):
+            pname = c.get("project_name")
+            proj = f" [project={pname}]" if pname else f" [project={c['project_id']} DELETED]"
+        budget = f" [max_tokens={c['max_tokens']}]" if c.get("max_tokens") else ""
         prompt = c["prompt"]
         if args.full:
             # Indent multi-line prompts under their header.
             indented = "\n".join("    " + line for line in prompt.splitlines())
-            print(f"{c['id']}: {c['expr']}{status}")
+            print(f"{c['id']}: {c['expr']}{status}{proj}{budget}")
             print(indented)
         else:
             # One-line preview. Collapse newlines so we don't break the table.
             preview = " ".join(prompt.split())
             if len(preview) > 100:
                 preview = preview[:100] + "…"
-            print(f"{c['id']}: {c['expr']}{status} — {preview}")
+            print(f"{c['id']}: {c['expr']}{status}{proj}{budget} — {preview}")
     return 0
 
 
@@ -564,10 +751,30 @@ def cmd_cron_set(args: argparse.Namespace) -> int:
     if not prompt:
         print("--prompt or --prompt-file is required", file=sys.stderr)
         return 1
+    headers = _headers(secret)
+    body: dict[str, Any] = {"expr": args.expr, "prompt": prompt}
+    # --project resolves a name to id; --no-project explicitly detaches.
+    # Neither flag → server keeps whatever project_id was already set.
+    if args.no_project:
+        body["project_id"] = None
+    elif args.project is not None:
+        pl = httpx.get(f"{base_url}/projects", headers=headers, timeout=10)
+        pl.raise_for_status()
+        matches = [p for p in pl.json() if p["name"] == args.project]
+        if not matches:
+            print(f"error: no project named '{args.project}'", file=sys.stderr)
+            return 2
+        body["project_id"] = matches[0]["id"]
+    # --max-tokens sets a per-cron budget; --no-max-tokens reverts to agent/
+    # global default. Neither → server preserves whatever's already set.
+    if args.no_max_tokens:
+        body["max_tokens"] = None
+    elif args.max_tokens is not None:
+        body["max_tokens"] = args.max_tokens
     r = httpx.put(
         f"{base_url}/agents/{args.agent}/crons/{args.id}",
-        headers=_headers(secret),
-        json={"expr": args.expr, "prompt": prompt},
+        headers=headers,
+        json=body,
         timeout=10,
     )
     if r.status_code >= 400:
@@ -625,6 +832,61 @@ def cmd_cron_history(args: argparse.Namespace) -> int:
         if len(summary) > 80:
             summary = summary[:80] + "…"
         print(f"{sid:38s}  {ts}  {status:7s}  {summary}")
+    return 0
+
+
+def cmd_session_set_project(args: argparse.Namespace) -> int:
+    """Reassign (or detach) a session's project binding."""
+    base_url, secret = _client_settings()
+    sid = args.session_id
+    headers = _headers(secret)
+
+    # Resolve agent from session metadata (avoids requiring --agent).
+    meta_r = httpx.get(
+        f"{base_url}/sessions/{sid}", headers=headers, timeout=10
+    )
+    if meta_r.status_code == 404:
+        print(f"error: session {sid} not found", file=sys.stderr)
+        return 2
+    meta_r.raise_for_status()
+    agent = meta_r.json()["agent_name"]
+
+    project_id: str | None
+    if args.none:
+        project_id = None
+    else:
+        # Accept a project name; look up its id via GET /projects.
+        pl = httpx.get(f"{base_url}/projects", headers=headers, timeout=10)
+        pl.raise_for_status()
+        matches = [p for p in pl.json() if p["name"] == args.project]
+        if not matches:
+            print(f"error: no project named '{args.project}'", file=sys.stderr)
+            return 2
+        project_id = matches[0]["id"]
+
+    r = httpx.patch(
+        f"{base_url}/agents/{agent}/sessions/{sid}/project",
+        headers=headers,
+        json={"project_id": project_id},
+        timeout=15,
+    )
+    if r.status_code != 200:
+        print(f"error: {r.status_code} {r.text}", file=sys.stderr)
+        return 2
+    result = r.json()
+    if not result.get("changed"):
+        print("no change — session is already assigned as requested")
+        return 0
+
+    def _label(p):
+        if p is None:
+            return "(no project)"
+        return f"{p['name']} [{p['id']}]"
+
+    print(
+        f"reassigned session {sid}: "
+        f"{_label(result.get('from'))} → {_label(result.get('to'))}"
+    )
     return 0
 
 
@@ -695,7 +957,12 @@ def _format_session(meta: dict, history: list[dict]) -> None:
             desc = f" — {d['description']}" if d.get("description") else ""
             print(f"  → shared: {d.get('path')} ({d.get('size')} bytes){desc}")
         elif k == "TurnMetrics":
-            print(f"     [metrics: in={d.get('input_tokens')} out={d.get('output_tokens')}]")
+            line = f"     [metrics: in={d.get('input_tokens')} out={d.get('output_tokens')}"
+            if d.get("ttft_ms") is not None:
+                line += f" · ttft {_fmt_ms(float(d['ttft_ms']))}"
+            if d.get("duration_ms") is not None:
+                line += f" · total {_fmt_ms(float(d['duration_ms']))}"
+            print(line + "]")
         elif k == "RunError":
             print(f"  ✗ error: {d.get('code')} — {_truncate(d.get('message', ''), 200)}")
         elif k == "SessionContext":
@@ -744,7 +1011,14 @@ def build_parser() -> argparse.ArgumentParser:
         func=cmd_init
     )
 
-    sub.add_parser("agents", help="list configured agents").set_defaults(func=cmd_agents)
+    agents_cmd = sub.add_parser(
+        "agents",
+        help="list configured agents, or show one with `ark agents <name>`",
+    )
+    agents_cmd.add_argument(
+        "name", nargs="?", help="agent to show in detail (omit to list all)"
+    )
+    agents_cmd.set_defaults(func=cmd_agents)
 
     sess = sub.add_parser("sessions", help="list an agent's sessions")
     sess.add_argument("agent")
@@ -808,6 +1082,33 @@ def build_parser() -> argparse.ArgumentParser:
     cron_set.add_argument(
         "--prompt-file", type=argparse.FileType("r"), help="read prompt from file"
     )
+    proj_grp = cron_set.add_mutually_exclusive_group()
+    proj_grp.add_argument(
+        "--project",
+        help="bind each fire's session to this project (by name)",
+    )
+    proj_grp.add_argument(
+        "--no-project",
+        action="store_true",
+        help="explicitly detach any project binding on the cron",
+    )
+    budget_grp = cron_set.add_mutually_exclusive_group()
+    budget_grp.add_argument(
+        "--max-tokens",
+        type=int,
+        help=(
+            "per-turn token budget for each fire (cumulative input+output). "
+            "Overrides the agent's setting and the global default."
+        ),
+    )
+    budget_grp.add_argument(
+        "--no-max-tokens",
+        action="store_true",
+        help=(
+            "explicitly revert this cron to using the agent's / global default "
+            "budget (drops any per-cron override)."
+        ),
+    )
     cron_set.set_defaults(func=cmd_cron_set)
 
     cron_remove = cron_sub.add_parser("remove", help="remove a cron entry")
@@ -828,5 +1129,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     show.add_argument("session_id")
     show.set_defaults(func=cmd_show)
+
+    session = sub.add_parser("session", help="manage a session")
+    session_sub = session.add_subparsers(dest="session_command", required=True)
+    set_project = session_sub.add_parser(
+        "set-project",
+        help="reassign or detach a session's project binding",
+    )
+    set_project.add_argument("session_id")
+    grp = set_project.add_mutually_exclusive_group(required=True)
+    grp.add_argument("project", nargs="?", help="project name to assign")
+    grp.add_argument(
+        "--none", action="store_true", help="detach the session from any project"
+    )
+    set_project.set_defaults(func=cmd_session_set_project)
 
     return parser

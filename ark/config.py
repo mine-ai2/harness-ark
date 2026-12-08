@@ -61,11 +61,12 @@ class AgentConfig:
     # Override for the model's input-token ceiling. Optional — falls back to
     # the table in ark.models. Used purely to compute the usage indicator.
     max_context_tokens: int | None = None
-    # Per-agent output-token budget passed to the provider. Optional — falls
-    # back to the provider default (4096), which truncates long plans/outputs
-    # for agents that need more (MineAI sanctioned extension, upstream-PR
-    # candidate).
-    max_tokens: int | None = None
+    # Per-agent per-response output cap passed to the provider on every
+    # stream_turn call. Optional — falls back to the SDK default of 4096,
+    # which truncates long plans/outputs. Distinct from `max_turn_tokens`
+    # (whole-turn budget) and cron `max_tokens` (per-cron turn budget) —
+    # this caps a SINGLE model response, not cumulative work across a turn.
+    max_output_tokens: int | None = None
     # MCP servers this agent may access. Names reference Config.mcp_servers.
     # Servers not listed here are invisible to the agent even if configured
     # globally.
@@ -91,6 +92,22 @@ class AgentConfig:
     # value, and never past max_iterations_ceiling.
     max_iterations: int = 16
     max_iterations_ceiling: int = 64
+    # Automatic session compaction — see docs/sessions.md.
+    compaction_enabled: bool = True
+    compaction_threshold: float = 0.85  # fraction of context_window that triggers
+    # Per-agent override for the per-turn cumulative token budget (input +
+    # output summed across iterations). Null → runtime.DEFAULT_TURN_TOKEN_BUDGET.
+    # Per-cron entries can further override this via crons.max_tokens.
+    max_turn_tokens: int | None = None
+    # Per-agent overrides for client-supplied `speed` hints on a turn.
+    # Each key is a hint name (e.g. "fast"); the value is either a dict of
+    # structured options the provider knows about (e.g.
+    # {"provider_sort": "latency"} for OpenRouter), or None to explicitly
+    # disable the provider-type's built-in default for that hint. A missing
+    # key leaves the provider-type's default in place; an empty dict means
+    # "apply no options for this hint" (same effect as null, but explicit).
+    # Resolution happens in runtime.resolve_speed_options.
+    speed_hints: dict[str, dict[str, Any] | None] | None = None
 
 
 @dataclass
@@ -262,10 +279,18 @@ def _agents(
             raise ConfigError(
                 f"agents.{name}.max_context_tokens must be a positive integer if set"
             )
-        max_tok = cfg.get("max_tokens")
-        if max_tok is not None and (not isinstance(max_tok, int) or max_tok <= 0):
+        if "max_tokens" in cfg:
+            # Renamed upstream (druths/ark#8). Unknown agent keys are otherwise
+            # ignored, so a stale config would silently fall back to the 4096
+            # default — fail loudly instead.
             raise ConfigError(
-                f"agents.{name}.max_tokens must be a positive integer if set"
+                f"agents.{name}.max_tokens was renamed to max_output_tokens "
+                "(the per-response output cap)"
+            )
+        max_out = cfg.get("max_output_tokens")
+        if max_out is not None and (not isinstance(max_out, int) or max_out <= 0):
+            raise ConfigError(
+                f"agents.{name}.max_output_tokens must be a positive integer if set"
             )
         agent_mcp = cfg.get("mcp_servers") or []
         if not isinstance(agent_mcp, list) or not all(
@@ -320,6 +345,48 @@ def _agents(
                 f"must be >= max_iterations ({max_iterations})"
             )
 
+        compaction_enabled = cfg.get("compaction_enabled", True)
+        if not isinstance(compaction_enabled, bool):
+            raise ConfigError(
+                f"agents.{name}.compaction_enabled must be a boolean"
+            )
+        compaction_threshold = cfg.get("compaction_threshold", 0.85)
+        if (
+            not isinstance(compaction_threshold, (int, float))
+            or not (0.0 < compaction_threshold < 1.0)
+        ):
+            raise ConfigError(
+                f"agents.{name}.compaction_threshold must be a number strictly between 0 and 1"
+            )
+        max_turn_tokens = cfg.get("max_turn_tokens")
+        if max_turn_tokens is not None and (
+            not isinstance(max_turn_tokens, int) or max_turn_tokens <= 0
+        ):
+            raise ConfigError(
+                f"agents.{name}.max_turn_tokens must be a positive integer if set"
+            )
+        speed_hints_raw = cfg.get("speed_hints")
+        speed_hints: dict[str, dict[str, Any] | None] | None = None
+        if speed_hints_raw is not None:
+            if not isinstance(speed_hints_raw, dict):
+                raise ConfigError(
+                    f"agents.{name}.speed_hints must be an object"
+                )
+            speed_hints = {}
+            for hint_name, hint_cfg in speed_hints_raw.items():
+                if not isinstance(hint_name, str) or not hint_name:
+                    raise ConfigError(
+                        f"agents.{name}.speed_hints keys must be non-empty strings"
+                    )
+                if hint_cfg is None:
+                    speed_hints[hint_name] = None
+                elif isinstance(hint_cfg, dict):
+                    speed_hints[hint_name] = dict(hint_cfg)
+                else:
+                    raise ConfigError(
+                        f"agents.{name}.speed_hints.{hint_name} must be an "
+                        f"object or null"
+                    )
         out[name] = AgentConfig(
             name=name,
             provider=provider,
@@ -327,7 +394,7 @@ def _agents(
             workspace=workspace,
             always_loaded_skills=list(skills),
             max_context_tokens=max_ctx,
-            max_tokens=max_tok,
+            max_output_tokens=max_out,
             mcp_servers=list(agent_mcp),
             always_loaded_mcp_servers=list(always_mcp),
             prompt_caching=prompt_caching,
@@ -336,5 +403,9 @@ def _agents(
             tool_result_max_bytes=_int_knob("tool_result_max_bytes", 65536),
             max_iterations=max_iterations,
             max_iterations_ceiling=max_iterations_ceiling,
+            compaction_enabled=compaction_enabled,
+            compaction_threshold=float(compaction_threshold),
+            max_turn_tokens=max_turn_tokens,
+            speed_hints=speed_hints,
         )
     return out

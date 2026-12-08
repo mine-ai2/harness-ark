@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import os
 import uuid
+from pathlib import Path
 
 import httpx
 
@@ -154,32 +155,27 @@ def mineai_call_tool(name: str, arguments: "dict[str, object]",
 
 
 _IMAGE_MAX_BYTES = 8 * 1024 * 1024  # sanity cap on a fetched tool image
-
-
-def _image_blind_provider() -> str:
-    """The session's provider type when its message path cannot carry tool
-    result images to the model (OpenRouter / OpenAI / Google today), else "".
-    An unknown provider keeps the attach behaviour."""
-    try:
-        from ark.provider import carries_tool_result_images
-
-        ctx = current_context()
-        provider_type = ctx.config.providers[ctx.agent.provider].provider_type
-    except Exception:  # noqa: BLE001 — no provider info: assume it can
-        return ""
-    if not isinstance(provider_type, str) or carries_tool_result_images(provider_type):
-        return ""
-    return provider_type
+# Where fetched tool imagery is written so the runtime can attach it by path
+# (Ark reads attachments from disk at message-build time). Under the agent
+# WORKSPACE, never the project root: project files are what clients browse.
+_TOOL_MEDIA_DIR = ".ark-tool-media"
+_IMAGE_EXTENSIONS = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/webp": "webp",
+    "image/gif": "gif",
+}
 
 
 def _attach_agent_images(body_json: str) -> str:
     """Tools that produce imagery for the MODEL (map.satellite) mark their
     result with ``agent_image`` — fetch the bytes through the gateway's
-    secret-gated endpoint and embed them as the in-band ``__ark_images__``
-    attachment the Ark runtime lifts into real image content blocks
-    (``split_tool_images``). Any failure degrades to the text-only result
-    with a note, never an error. On a provider path that cannot carry images
-    the result says ``attached: false`` with the reason instead."""
+    secret-gated endpoint, write them under the agent workspace, and register
+    them on ``current_context().pending_attachments``; the runtime folds that
+    into the ToolResult's ``attachments``, which every provider path (Anthropic
+    image blocks, OpenAI/OpenRouter follow-up user message, Gemini inline
+    parts) shows the model. Any failure degrades to the text-only result with
+    a note, never an error."""
     if '"agent_image"' not in body_json:
         return body_json
     try:
@@ -191,33 +187,27 @@ def _attach_agent_images(body_json: str) -> str:
     path = ref.get("url") if isinstance(ref, dict) else None
     if not isinstance(path, str) or not path.startswith("/"):
         return body_json
-    provider_type = _image_blind_provider()
-    if provider_type:
-        # Honest result (mine-capstone#1419): this provider path sends tool
-        # results as text only, so the image would be dropped on the way to
-        # the model. Skip the fetch and say so.
-        result["agent_image"] = {
-            "attached": False,
-            "note": (
-                f"not shown to you: the {provider_type} model path carries tool "
-                "results as text only. Work from the data in this result and "
-                "tell the user you could not view the image."
-            ),
-        }
-        return json.dumps(body)
+    media_type = str(ref.get("media_type") or "image/png")
     try:
+        ext = _IMAGE_EXTENSIONS.get(media_type)
+        if ext is None:
+            raise ValueError(f"unsupported image type {media_type!r}")
         url, secret = _gateway()
         resp = httpx.get(f"{url}{path}", headers={"X-Harness-Secret": secret}, timeout=_TIMEOUT)
         resp.raise_for_status()
         if len(resp.content) > _IMAGE_MAX_BYTES:
             raise ValueError(f"image too large ({len(resp.content)} bytes)")
-        import base64
-
-        body["__ark_images__"] = [{
-            "media_type": str(ref.get("media_type") or "image/png"),
-            "data_b64": base64.b64encode(resp.content).decode("ascii"),
-        }]
-        result["agent_image"] = {"attached": True, "media_type": ref.get("media_type") or "image/png"}
+        ctx = current_context()
+        media_dir = Path(ctx.agent.workspace) / _TOOL_MEDIA_DIR
+        media_dir.mkdir(parents=True, exist_ok=True)
+        target = media_dir / f"{uuid.uuid4().hex}.{ext}"
+        target.write_bytes(resp.content)
+        if ctx.pending_attachments is None:
+            ctx.pending_attachments = []
+        ctx.pending_attachments.append(
+            {"type": "image", "path": str(target.resolve()), "mime": media_type}
+        )
+        result["agent_image"] = {"attached": True, "media_type": media_type}
     except Exception as exc:  # noqa: BLE001 — imagery is best-effort
         result["agent_image"] = {"attached": False, "note": f"image fetch failed: {exc}"}
     return json.dumps(body)

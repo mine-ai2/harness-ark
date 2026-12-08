@@ -8,6 +8,8 @@ normalized `ProviderEvent` union.
 from __future__ import annotations
 
 import json
+import time
+from dataclasses import replace
 from typing import Any, AsyncIterator, Iterable, Protocol
 
 import anthropic
@@ -34,6 +36,89 @@ from .types import (
 )
 
 
+# ---------------------------------------------------------------------------
+# Multimodal attachment loading (shared across all three provider adapters)
+# ---------------------------------------------------------------------------
+#
+# Attachments on ToolResult rows carry a filesystem path, not inline bytes.
+# At message-list build time we read + base64-encode on demand. Keeping
+# bytes out of the DB keeps rows small; the file lives on disk anyway
+# (uploaded via /uploads or written by a tool).
+#
+# These helpers return provider-native content blocks for an {image, path,
+# mime} attachment dict, or None if the file can't be read or the type
+# isn't image. PDF/audio/video land in later phases.
+
+
+def _load_attachment_bytes(att: dict[str, Any]) -> tuple[bytes, str] | None:
+    """Read `att["path"]` and return (bytes, mime) — or None if the file
+    doesn't exist or the attachment metadata is malformed. Called by each
+    provider adapter's block translator."""
+    from pathlib import Path as _Path
+
+    path = att.get("path")
+    mime = att.get("mime")
+    if not path or not mime:
+        return None
+    p = _Path(path)
+    if not p.is_file():
+        return None
+    try:
+        return p.read_bytes(), str(mime)
+    except OSError:
+        return None
+
+
+def _anthropic_image_block(att: dict[str, Any]) -> dict[str, Any] | None:
+    """Build Anthropic's image content block from an attachment dict.
+    Returns None if the attachment can't be loaded or isn't an image."""
+    import base64 as _b64
+
+    if att.get("type") != "image":
+        return None
+    loaded = _load_attachment_bytes(att)
+    if loaded is None:
+        return None
+    data, mime = loaded
+    return {
+        "type": "image",
+        "source": {
+            "type": "base64",
+            "media_type": mime,
+            "data": _b64.b64encode(data).decode("ascii"),
+        },
+    }
+
+
+def _openai_image_block(att: dict[str, Any]) -> dict[str, Any] | None:
+    """Build OpenAI/OpenRouter's image_url content block from an attachment
+    dict. Uses a data: URL (base64-inline) so there's no transient URL
+    hosting required. Returns None if the attachment can't be loaded or
+    isn't an image."""
+    import base64 as _b64
+
+    if att.get("type") != "image":
+        return None
+    loaded = _load_attachment_bytes(att)
+    if loaded is None:
+        return None
+    data, mime = loaded
+    data_url = f"data:{mime};base64,{_b64.b64encode(data).decode('ascii')}"
+    return {"type": "image_url", "image_url": {"url": data_url}}
+
+
+def _google_image_part(att: dict[str, Any]) -> Any | None:
+    """Build a Gemini `Part` carrying an image, from an attachment dict.
+    Returns None if the attachment can't be loaded or isn't an image."""
+    if att.get("type") != "image":
+        return None
+    loaded = _load_attachment_bytes(att)
+    if loaded is None:
+        return None
+    data, mime = loaded
+    return gtypes.Part(inline_data=gtypes.Blob(mime_type=mime, data=data))
+
+
 def _upload_marker(msg: UploadMessage) -> str:
     return (
         f"[user attached a file: original name '{msg.original_name}', "
@@ -46,7 +131,32 @@ def _shared_marker(msg: SharedFile) -> str:
     return f"[shared with user: '{msg.path}' ({msg.size} bytes){desc}]"
 
 
+def _with_timings(
+    evt: "TurnUsageEvent", t0: float, t_first: float | None
+) -> "TurnUsageEvent":
+    """Attach adapter-measured wall-clock timings to a TurnUsageEvent.
+
+    `t0` is the monotonic clock just before the request went out; `t_first`
+    is the monotonic clock when the first streamed output event arrived
+    (None if the stream ended with no output — rare, but e.g. a model that
+    refuses or an immediate stop). Called at TurnUsageEvent emission time,
+    so `duration_ms` is request → usage-chunk, not request → stream close
+    (the difference is negligible — usage is the penultimate event)."""
+    now = time.monotonic()
+    return replace(
+        evt,
+        ttft_ms=(t_first - t0) * 1000.0 if t_first is not None else None,
+        duration_ms=(now - t0) * 1000.0,
+    )
+
+
 class Provider(Protocol):
+    # Provider-type baseline for client "speed" hints — see
+    # runtime.resolve_speed_options. Each key is a hint name (e.g. "fast");
+    # each value is a dict of structured options the adapter knows how to
+    # apply. Empty for providers that have no speed knob.
+    DEFAULT_SPEED_HINTS: dict[str, dict[str, Any]] = {}
+
     async def stream_turn(
         self,
         *,
@@ -56,6 +166,7 @@ class Provider(Protocol):
         tools: list[ToolSchema],
         max_tokens: int = 4096,
         prompt_caching: bool = False,
+        speed_options: dict[str, Any] | None = None,
     ) -> AsyncIterator[ProviderEvent]: ...
 
 
@@ -65,6 +176,8 @@ class Provider(Protocol):
 
 
 class AnthropicProvider:
+    DEFAULT_SPEED_HINTS: dict[str, dict[str, Any]] = {}
+
     def __init__(self, api_key: str, base_url: str | None = None) -> None:
         kwargs: dict[str, Any] = {"api_key": api_key}
         if base_url:
@@ -80,7 +193,11 @@ class AnthropicProvider:
         tools: list[ToolSchema],
         max_tokens: int = 4096,
         prompt_caching: bool = False,
+        speed_options: dict[str, Any] | None = None,
     ) -> AsyncIterator[ProviderEvent]:
+        # Anthropic direct has no latency/throughput sort knob; the hint is
+        # silently ignored (per "hint, not contract").
+        del speed_options
         api_messages = to_anthropic_messages(messages)
         api_tools = [to_anthropic_tool(t) for t in tools]
         api_system: Any = system
@@ -102,9 +219,17 @@ class AnthropicProvider:
         if api_tools:
             kwargs["tools"] = api_tools
         state = _State()
+        t0 = time.monotonic()
+        t_first: float | None = None
         async with self._client.messages.stream(**kwargs) as stream:
             async for event in stream:
                 for translated in _translate(event, state, model):
+                    if t_first is None and isinstance(
+                        translated, (TextDelta, ThinkingDelta, ToolCallEvent)
+                    ):
+                        t_first = time.monotonic()
+                    if isinstance(translated, TurnUsageEvent):
+                        translated = _with_timings(translated, t0, t_first)
                     yield translated
 
 
@@ -215,26 +340,30 @@ def to_anthropic_messages(messages: list[Message]) -> list[dict[str, Any]]:
             blocks = []
             while i < n and isinstance(messages[i], ToolResult):
                 tr = messages[i]
-                content: Any = tr.output
-                if tr.images:
-                    # Attached images (map.satellite) become real image
-                    # content blocks after the text — the model SEES them.
-                    content = [{"type": "text", "text": tr.output or "(image result)"}] + [
-                        {
-                            "type": "image",
-                            "source": {
-                                "type": "base64",
-                                "media_type": img.get("media_type", "image/png"),
-                                "data": img.get("data_b64", ""),
-                            },
-                        }
-                        for img in tr.images
+                # Multimodal: if the tool attached media (via view_media),
+                # Anthropic's tool_result accepts a `content` array mixing
+                # text + image blocks. Pure-text results stay as a bare
+                # string for the common case.
+                if tr.attachments:
+                    # Anthropic rejects an empty text block.
+                    content_parts: list[dict[str, Any]] = [
+                        {"type": "text", "text": tr.output or "(media result)"}
                     ]
-                block: dict[str, Any] = {
-                    "type": "tool_result",
-                    "tool_use_id": tr.call_id,
-                    "content": content,
-                }
+                    for att in tr.attachments:
+                        img = _anthropic_image_block(att)
+                        if img is not None:
+                            content_parts.append(img)
+                    block: dict[str, Any] = {
+                        "type": "tool_result",
+                        "tool_use_id": tr.call_id,
+                        "content": content_parts,
+                    }
+                else:
+                    block = {
+                        "type": "tool_result",
+                        "tool_use_id": tr.call_id,
+                        "content": tr.output,
+                    }
                 if tr.is_error:
                     block["is_error"] = True
                 blocks.append(block)
@@ -397,6 +526,8 @@ def _parse_tool_arguments(raw: str) -> tuple[dict[str, Any], bool]:
 
 
 class OpenAIProvider:
+    DEFAULT_SPEED_HINTS: dict[str, dict[str, Any]] = {}
+
     def __init__(
         self,
         api_key: str,
@@ -420,6 +551,7 @@ class OpenAIProvider:
         tools: list[ToolSchema],
         max_tokens: int = 4096,
         prompt_caching: bool = False,
+        speed_options: dict[str, Any] | None = None,
     ) -> AsyncIterator[ProviderEvent]:
         api_messages = self._prepare_messages(
             system, messages, model=model, prompt_caching=prompt_caching
@@ -437,10 +569,27 @@ class OpenAIProvider:
         }
         if api_tools:
             kwargs["tools"] = api_tools
+        extra_body = self._build_extra_body(speed_options)
+        if extra_body:
+            kwargs["extra_body"] = extra_body
+        t0 = time.monotonic()
+        t_first: float | None = None
         stream = await self._client.chat.completions.create(**kwargs)
         async for evt in _translate_openai_stream(stream, model=model):
+            if t_first is None and isinstance(
+                evt, (TextDelta, ThinkingDelta, ToolCallEvent)
+            ):
+                t_first = time.monotonic()
+            if isinstance(evt, TurnUsageEvent):
+                evt = _with_timings(evt, t0, t_first)
             yield evt
 
+    def _build_extra_body(
+        self, speed_options: dict[str, Any] | None
+    ) -> dict[str, Any]:
+        # OpenAI direct ignores speed_options; overridden by OpenRouter.
+        del speed_options
+        return {}
 
     def _prepare_messages(
         self, system: str, messages: list[Message], *, model: str,
@@ -460,6 +609,20 @@ class OpenRouterProvider(OpenAIProvider):
     """
 
     DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
+
+    # Fast on OpenRouter: soft-prefer providers with a rolling p50 TTFT
+    # under 1s, but DON'T override the default router's provider ranking
+    # (which already weighs TTFT). Setting `sort: "latency"` instead would
+    # opt out of that smart router and rank purely by historical p50,
+    # which in practice ends up picking providers with worse p90/p99
+    # behavior (observed +30-60% TTFT regression on real traffic). The
+    # soft threshold biases without downgrading. 1.0s is an educated
+    # default — users can tune via speed_hints. Fallbacks still work if
+    # no provider qualifies.
+    # https://openrouter.ai/docs/features/provider-routing
+    DEFAULT_SPEED_HINTS: dict[str, dict[str, Any]] = {
+        "fast": {"preferred_max_latency_p50": 1.0},
+    }
 
     def __init__(
         self,
@@ -485,6 +648,36 @@ class OpenRouterProvider(OpenAIProvider):
         if prompt_caching and model.startswith("anthropic/"):
             _mark_openrouter_cache(api_messages)
         return api_messages
+
+
+    def _build_extra_body(
+        self, speed_options: dict[str, Any] | None
+    ) -> dict[str, Any]:
+        """Translate structured speed_options into OpenRouter's `provider`
+        extension on the request body. Supported keys:
+
+        - `provider_sort`: "latency" | "throughput" | "price" — opts out of
+          the default router and ranks providers by that metric alone.
+          Rarely the right answer for TTFT (see DEFAULT_SPEED_HINTS note).
+        - `preferred_max_latency_p50`: float seconds — a soft threshold
+          OpenRouter uses to pre-filter the provider pool before the
+          default router picks. Doesn't override the router, just biases it.
+
+        Unknown/invalid values are dropped silently — a config typo won't
+        400 the OpenRouter call."""
+        if not speed_options:
+            return {}
+        provider: dict[str, Any] = {}
+        sort = speed_options.get("provider_sort")
+        if sort in ("latency", "throughput", "price"):
+            provider["sort"] = sort
+        p50 = speed_options.get("preferred_max_latency_p50")
+        if isinstance(p50, (int, float)) and p50 > 0:
+            provider["preferred_max_latency"] = {"p50": float(p50)}
+        if not provider:
+            return {}
+        return {"provider": provider}
+
 
 
 def _mark_openrouter_cache(api_messages: list[dict[str, Any]]) -> None:
@@ -569,23 +762,27 @@ def to_openai_messages(system: str, messages: list[Message]) -> list[dict[str, A
                     "content": m.output if not m.is_error else f"ERROR: {m.output}",
                 }
             )
+            # Multimodal: OpenAI's `tool` role content is text-only, so an
+            # image attached by the tool goes out as a FOLLOW-UP user message
+            # (image blocks + a short text pointer back to the tool_call_id)
+            # right after the tool_result. OpenRouter translates this to the
+            # routed model's native shape (e.g., Anthropic's image blocks on
+            # a user turn). Also covers any OpenAI-compatible gateway.
+            if m.attachments:
+                content_parts: list[dict[str, Any]] = [
+                    {"type": "text",
+                     "text": f"[attached by tool_call {m.call_id}]"}
+                ]
+                for att in m.attachments:
+                    img = _openai_image_block(att)
+                    if img is not None:
+                        content_parts.append(img)
+                if len(content_parts) > 1:
+                    out.append({"role": "user", "content": content_parts})
             i += 1
         else:  # pragma: no cover
             raise TypeError(f"unknown message: {type(m).__name__}")
     return out
-
-
-# Provider types whose message translator carries `ToolResult.images` to the
-# model as real image blocks. `to_openai_messages` (OpenAI and OpenRouter) and
-# `to_google_contents` send a tool result's text only, so a skill must not
-# tell the model an image is attached on those paths (mine-capstone#1419).
-TOOL_RESULT_IMAGE_PROVIDER_TYPES = frozenset({"anthropic"})
-
-
-def carries_tool_result_images(provider_type: str) -> bool:
-    """True when a tool result's attached images reach the model on this
-    provider path."""
-    return provider_type in TOOL_RESULT_IMAGE_PROVIDER_TYPES
 
 
 def to_openai_tool(t: ToolSchema) -> dict[str, Any]:
@@ -692,6 +889,8 @@ class GoogleProvider:
       calls back to us instead of trying to dispatch them itself.
     """
 
+    DEFAULT_SPEED_HINTS: dict[str, dict[str, Any]] = {}
+
     def __init__(self, api_key: str, base_url: str | None = None) -> None:
         client_kwargs: dict[str, Any] = {"api_key": api_key}
         if base_url:
@@ -707,7 +906,10 @@ class GoogleProvider:
         tools: list[ToolSchema],
         max_tokens: int = 4096,
         prompt_caching: bool = False,  # Google caches implicitly; reported only
+        speed_options: dict[str, Any] | None = None,
     ) -> AsyncIterator[ProviderEvent]:
+        # Gemini direct has no latency/throughput sort knob.
+        del speed_options
         contents = to_google_contents(messages)
         config_kwargs: dict[str, Any] = {
             "max_output_tokens": max_tokens,
@@ -724,10 +926,18 @@ class GoogleProvider:
                 )
             ]
         config = gtypes.GenerateContentConfig(**config_kwargs)
+        t0 = time.monotonic()
+        t_first: float | None = None
         stream = await self._client.aio.models.generate_content_stream(
             model=model, contents=contents, config=config
         )
         async for evt in _translate_google_stream(stream, model=model):
+            if t_first is None and isinstance(
+                evt, (TextDelta, ThinkingDelta, ToolCallEvent)
+            ):
+                t_first = time.monotonic()
+            if isinstance(evt, TurnUsageEvent):
+                evt = _with_timings(evt, t0, t_first)
             yield evt
 
 
@@ -777,6 +987,10 @@ def to_google_contents(messages: list[Message]) -> list[Any]:
                 out.append(gtypes.Content(role="model", parts=parts))
         elif isinstance(m, ToolResult):
             parts = []
+            # Collect any image attachments across this ToolResult cluster;
+            # Gemini's FunctionResponse is text-only, so we emit image parts
+            # in a FOLLOW-UP user Content block immediately after.
+            follow_up_media: list[Any] = []
             while i < n and isinstance(messages[i], ToolResult):
                 tr = messages[i]
                 # Google's API requires a non-empty `name` on every FunctionResponse.
@@ -795,6 +1009,10 @@ def to_google_contents(messages: list[Message]) -> list[Any]:
                         )
                     )
                 )
+                for att in tr.attachments or []:
+                    part = _google_image_part(att)
+                    if part is not None:
+                        follow_up_media.append(part)
                 i += 1
             # Mid-turn input right after the results: same user Content
             # (function_response parts, then text) — Gemini expects roles to
@@ -804,6 +1022,16 @@ def to_google_contents(messages: list[Message]) -> list[Any]:
                     parts.append(gtypes.Part(text=messages[i].text))
                 i += 1
             out.append(gtypes.Content(role="user", parts=parts))
+            if follow_up_media:
+                # Prepend a short text part so the model has context for the
+                # loose images arriving on a user turn — otherwise it may
+                # ignore them. Gemini accepts mixed text + inline_data parts
+                # in a single user Content.
+                out.append(gtypes.Content(
+                    role="user",
+                    parts=[gtypes.Part(text="[attached by prior tool_result]")]
+                          + follow_up_media,
+                ))
         else:  # pragma: no cover
             raise TypeError(f"unknown message: {type(m).__name__}")
     return out

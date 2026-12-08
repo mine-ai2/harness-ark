@@ -43,6 +43,11 @@ class ToolContext:
     # unforgeable server-side channel as session_id — never model-visible.
     # Skills read per-session capabilities from here (e.g. a callback pair).
     metadata: dict | None = None
+    # Scratchpad a tool can append media attachments to during its invocation.
+    # The runtime drains this list into the ToolResult's `attachments` field
+    # after the tool returns, then clears it. See the view_media built-in.
+    # Each entry: {"type": "image" | "pdf" | ..., "path": "...", "mime": "..."}.
+    pending_attachments: list[dict] | None = None
 
 
 _context: ContextVar[ToolContext] = ContextVar("ark_tool_context")
@@ -484,7 +489,11 @@ def _set_heartbeat(*, seconds: float | None) -> str:
     return f"heartbeat set to {s}s for {ctx.agent.name}"
 
 
-def _add_cron(*, id: str, expr: str, prompt: str) -> str:
+def _add_cron(
+    *, id: str, expr: str, prompt: str,
+    project_id: str | None = None,
+    max_tokens: int | None = None,
+) -> str:
     # Validate cron expression
     try:
         from croniter import croniter
@@ -493,12 +502,29 @@ def _add_cron(*, id: str, expr: str, prompt: str) -> str:
     except Exception as e:  # noqa: BLE001
         raise ToolError(f"invalid cron expression {expr!r}: {e}")
     ctx = current_context()
+    if project_id is not None:
+        from . import projects as _projects
+
+        p = _projects.get(ctx.conn, project_id)
+        if p is None or p.deleted_at is not None:
+            raise ToolError(
+                f"unknown project {project_id!r}. Call list_projects to see "
+                "available projects, or get_current_session_info to use the "
+                "project of the current session."
+            )
+    if max_tokens is not None and (not isinstance(max_tokens, int) or max_tokens <= 0):
+        raise ToolError("max_tokens must be a positive integer if set")
     ctx.conn.execute(
-        "INSERT INTO crons(agent_name, id, expr, prompt, enabled) VALUES (?,?,?,?,1) "
-        "ON CONFLICT(agent_name, id) DO UPDATE SET expr=excluded.expr, prompt=excluded.prompt, enabled=1",
-        (ctx.agent.name, id, expr, prompt),
+        "INSERT INTO crons(agent_name, id, expr, prompt, enabled, project_id, max_tokens) "
+        "VALUES (?,?,?,?,1,?,?) "
+        "ON CONFLICT(agent_name, id) DO UPDATE SET "
+        "expr=excluded.expr, prompt=excluded.prompt, enabled=1, "
+        "project_id=excluded.project_id, max_tokens=excluded.max_tokens",
+        (ctx.agent.name, id, expr, prompt, project_id, max_tokens),
     )
-    return f"cron '{id}' set: {expr}"
+    proj_suffix = f" (project={project_id})" if project_id else ""
+    budget_suffix = f" (max_tokens={max_tokens})" if max_tokens else ""
+    return f"cron '{id}' set: {expr}{proj_suffix}{budget_suffix}"
 
 
 def _remove_cron(*, id: str) -> str:
@@ -512,14 +538,30 @@ def _remove_cron(*, id: str) -> str:
 
 
 def _list_crons() -> str:
+    from . import projects as _projects
+
     ctx = current_context()
     rows = ctx.conn.execute(
-        "SELECT id, expr, prompt FROM crons WHERE agent_name = ? AND enabled = 1 ORDER BY id",
+        "SELECT id, expr, prompt, project_id, max_tokens "
+        "FROM crons WHERE agent_name = ? AND enabled = 1 ORDER BY id",
         (ctx.agent.name,),
     ).fetchall()
     if not rows:
         return "(no crons)"
-    return "\n".join(f"{r['id']}: {r['expr']} — {r['prompt'][:60]}" for r in rows)
+    lines = []
+    for r in rows:
+        proj_label = ""
+        if r["project_id"]:
+            p = _projects.get(ctx.conn, r["project_id"])
+            if p is not None and p.deleted_at is None:
+                proj_label = f" [project={p.name}]"
+            else:
+                proj_label = f" [project={r['project_id']} DELETED]"
+        budget_label = f" [max_tokens={r['max_tokens']}]" if r["max_tokens"] else ""
+        lines.append(
+            f"{r['id']}: {r['expr']}{proj_label}{budget_label} — {r['prompt'][:60]}"
+        )
+    return "\n".join(lines)
 
 
 _register(
@@ -538,13 +580,37 @@ _register(
 _register(
     ToolSchema(
         name="add_cron",
-        description="Create or update a cron entry for this agent. `expr` is a 5-field UNIX cron expression; `prompt` is the starting message when the cron fires.",
+        description=(
+            "Create or update a cron entry for this agent. `expr` is a 5-field "
+            "UNIX cron expression; `prompt` is the starting message when the "
+            "cron fires. Optional `project_id` binds each fire's session to a "
+            "project (use `list_projects` to see available projects, or "
+            "`get_current_session_info` for the current session's project). "
+            "Omit or pass null for a project-less cron. Bound sessions inherit "
+            "the project's system-prompt stanza from turn 1 and their uploads "
+            "land in the project's uploads dir. Optional `max_tokens` is the "
+            "per-turn token budget (cumulative input+output across iterations) "
+            "for each fire; overrides the agent's setting and the global "
+            "default. Use when this specific cron needs a larger or smaller "
+            "budget than the agent's default."
+        ),
         input_schema={
             "type": "object",
             "properties": {
                 "id": {"type": "string"},
                 "expr": {"type": "string"},
                 "prompt": {"type": "string"},
+                "project_id": {
+                    "type": ["string", "null"],
+                    "description": "Optional project uuid to bind each fire to.",
+                },
+                "max_tokens": {
+                    "type": ["integer", "null"],
+                    "description": (
+                        "Optional per-turn token budget for each fire "
+                        "(cumulative input+output across iterations)."
+                    ),
+                },
             },
             "required": ["id", "expr", "prompt"],
         },
@@ -603,7 +669,7 @@ def _post_to_session(*, session_id: str, body: str) -> str:
             f"session {session_id} not found, or not owned by agent {ctx.agent.name}"
         )
     msg = AssistantText(text=body, injected_from=ctx.session_id)
-    runtime.append_message(ctx.conn, session_id, msg)
+    row_id = runtime.append_message(ctx.conn, session_id, msg)
     broker.publish(
         session_id,
         {
@@ -612,6 +678,7 @@ def _post_to_session(*, session_id: str, body: str) -> str:
             "agent_name": ctx.agent.name,
             "from_session_id": ctx.session_id,  # source session (where this came from)
             "text": body,
+            "event_id": row_id,                 # messages.id — cursor advances here too
         },
     )
     return f"posted to session {session_id}"
@@ -736,6 +803,22 @@ def _get_project_info() -> dict | None:
     }
 
 
+def _list_projects() -> list[dict]:
+    """List active projects on the server."""
+    from . import projects as _projects
+
+    ctx = current_context()
+    return [
+        {
+            "id": p.id,
+            "name": p.name,
+            "root": p.root,
+            "description": p.description,
+        }
+        for p in _projects.list_projects(ctx.conn)
+    ]
+
+
 _register(
     ToolSchema(
         name="get_current_time",
@@ -780,6 +863,20 @@ _register(
         input_schema={"type": "object", "properties": {}},
     ),
     _get_project_info,
+)
+
+_register(
+    ToolSchema(
+        name="list_projects",
+        description=(
+            "List all active (non-deleted) projects on the server, with id, "
+            "name, root path, and description. Useful for finding a project's "
+            "id when the user names one you're not currently in (e.g. to bind "
+            "a cron to it via `add_cron(project_id=...)`)."
+        ),
+        input_schema={"type": "object", "properties": {}},
+    ),
+    _list_projects,
 )
 
 
@@ -836,47 +933,118 @@ def _shared_file_roots(ctx: "ToolContext") -> list[tuple[str, Path]]:
 
 
 def _share_with_client(*, path: str, description: str = "") -> str:
-    from . import broker, runtime, workspace as ws
+    """Make a file in this agent's workspace OR this session's project
+    root available to the client. Resolves `path` as:
+
+    - Relative (e.g. "report.pdf", "sub/x.txt") → resolved against
+      `_shared_file_roots`: the project root first in a project-bound
+      session (the agent's cwd there), then the agent's workspace.
+    - Absolute (e.g. "/root/.ark/agents/scribe/workspace/report.pdf" or
+      "/var/projects/foo/report.pdf") → resolved against both the agent's
+      workspace and the current session's project root (if any). The
+      first that contains the file wins; otherwise ToolError.
+
+    This lets agents share project-root files without an intermediate
+    copy into workspace. Clients receive the file_available event with
+    a `root` discriminator ("workspace" | "project") plus `project_id`
+    when applicable, so they know which download endpoint to hit.
+    """
+    from . import broker, projects as _projects, runtime, workspace as ws
     from .types import SharedFile
 
     ctx = current_context()
-    roots = _shared_file_roots(ctx)
-    full = base = None
-    path_error: str | None = None
-    resolved_any = False
-    for _kind, root in roots:
-        try:
-            candidate = ws.resolve(root, path)
-        except ws.WorkspaceError as e:
-            if path_error is None:
-                path_error = str(e)
-            continue
-        resolved_any = True
-        if candidate.is_file():
-            full, base = candidate, root
-            break
-    if full is None or base is None:
-        # Traversal/absolute paths escape every root — report that, not a
-        # misleading "missing file".
-        raise ToolError(path_error if not resolved_any and path_error else f"not a file: {path}")
+    candidate = Path(path).expanduser()
+    workspace_real = Path(ctx.agent.workspace).resolve()
 
-    rel = ws.relative_to_workspace(base, full)
+    full: Path | None = None
+    root_kind = "workspace"
+    project_id: str | None = None
+
+    if candidate.is_absolute():
+        # Absolute paths get a dual-root check: workspace first, then the
+        # session's project root.
+        resolved = candidate.resolve()
+        try:
+            resolved.relative_to(workspace_real)
+            full = resolved
+            root_kind = "workspace"
+        except ValueError:
+            project = runtime.session_project(ctx.conn, ctx.session_id)
+            if project is None:
+                raise ToolError(
+                    f"path is outside the agent's workspace and this session "
+                    f"has no project binding: {path!r}"
+                )
+            project_root_real = Path(project.root).resolve()
+            try:
+                resolved.relative_to(project_root_real)
+                full = resolved
+                root_kind = "project"
+                project_id = project.id
+            except ValueError:
+                raise ToolError(
+                    f"path is outside both this agent's workspace "
+                    f"({workspace_real}) and the current session's project "
+                    f"root ({project_root_real}): {path!r}"
+                )
+        if not full.is_file():
+            raise ToolError(f"not a file: {path}")
+    else:
+        # Relative paths resolve against the agent's cwd first — the project
+        # root in a project-bound session — then the workspace (fallback for
+        # paths written before the cwd fix, mine-capstone#602).
+        path_error: str | None = None
+        resolved_any = False
+        for kind, root in _shared_file_roots(ctx):
+            try:
+                candidate_full = ws.resolve(root, path)
+            except ws.WorkspaceError as e:
+                if path_error is None:
+                    path_error = str(e)
+                continue
+            resolved_any = True
+            if candidate_full.is_file():
+                full, root_kind = candidate_full, kind
+                break
+        if full is None:
+            # Traversal escapes every root — report that, not a misleading
+            # "missing file".
+            raise ToolError(
+                path_error if not resolved_any and path_error else f"not a file: {path}"
+            )
+
+    # Compute the root-relative path for the SharedFile row + wire frame.
+    if root_kind == "workspace":
+        rel = ws.relative_to_workspace(ctx.agent.workspace, full)
+    else:
+        project = runtime.session_project(ctx.conn, ctx.session_id)
+        assert project is not None  # a project root only matches when bound
+        project_id = project.id
+        rel = _projects.relative_to_root(project, full)
+
     size = full.stat().st_size
-    runtime.append_message(
-        ctx.conn, ctx.session_id, SharedFile(path=rel, description=description, size=size)
+    row_id = runtime.append_message(
+        ctx.conn, ctx.session_id,
+        SharedFile(
+            path=rel, description=description, size=size,
+            root=root_kind, project_id=project_id,
+        ),
     )
-    broker.publish(
-        ctx.session_id,
-        {
-            "type": "file_available",
-            "session_id": ctx.session_id,
-            "agent_name": ctx.agent.name,
-            "path": rel,
-            "description": description,
-            "size": size,
-        },
-    )
-    return f"shared {rel} with the client ({size} bytes)"
+    payload: dict[str, Any] = {
+        "type": "file_available",
+        "session_id": ctx.session_id,
+        "agent_name": ctx.agent.name,
+        "path": rel,
+        "description": description,
+        "size": size,
+        "event_id": row_id,
+        "root": root_kind,
+    }
+    if project_id is not None:
+        payload["project_id"] = project_id
+    broker.publish(ctx.session_id, payload)
+    where = f"workspace:{rel}" if root_kind == "workspace" else f"project:{rel}"
+    return f"shared {where} with the client ({size} bytes)"
 
 
 _register(
@@ -891,7 +1059,18 @@ _register(
 _register(
     ToolSchema(
         name="share_with_client",
-        description="Make a file you produced available to the user. The file appears in their UI as a downloadable artifact. `path` is relative to your current working directory (the project root in a project session, your agent workspace otherwise); `description` is an optional short note shown alongside.",
+        description=(
+            "Make a file available to the user as a downloadable artifact. "
+            "`path` can be either (a) relative to your current working "
+            "directory (the project root in a project session, your agent "
+            "workspace otherwise) — e.g. `report.pdf` or `sub/draft.md` — or "
+            "(b) an absolute path, which may point into this agent's "
+            "workspace OR into the current session's bound project root. The "
+            "file is NOT copied; it stays where it is and the client fetches "
+            "it directly. `description` is an optional short note shown "
+            "alongside. Attempts to share paths outside both locations fail "
+            "with ToolError."
+        ),
         input_schema={
             "type": "object",
             "properties": {
@@ -902,6 +1081,108 @@ _register(
         },
     ),
     _share_with_client,
+)
+
+
+# ---------------------------------------------------------------------------
+# Multi-modal input: attach a media file to this tool call's result so the
+# model perceives it on the next iteration (via the provider's native
+# multimodal content block — image_block for Anthropic, image_url for OpenAI
+# etc.). Images only in v1; PDFs/audio/video land as separate phases.
+# ---------------------------------------------------------------------------
+
+# Media types v1 can route to a provider. The runtime doesn't check the
+# model's actual capability here — if the provider rejects the next call
+# because the model doesn't accept this media type, that error bubbles up
+# as a normal provider error with the provider's own message. Dynamic
+# capability signaling without a hardcoded capability table.
+_SUPPORTED_MEDIA_MIMES_V1 = {
+    "image/png": "image",
+    "image/jpeg": "image",
+    "image/webp": "image",
+    "image/gif": "image",
+}
+
+
+def _detect_mime(path: Path) -> str:
+    """Best-effort mime from magic bytes, falling back to extension. Standard
+    library `mimetypes` works for extensions; we check magic bytes for a few
+    common image formats to catch misnamed files."""
+    import mimetypes
+
+    try:
+        with path.open("rb") as f:
+            head = f.read(16)
+    except OSError:
+        head = b""
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if head.startswith(b"RIFF") and len(head) >= 12 and head[8:12] == b"WEBP":
+        return "image/webp"
+    if head.startswith(b"GIF87a") or head.startswith(b"GIF89a"):
+        return "image/gif"
+    mime, _ = mimetypes.guess_type(str(path))
+    return mime or "application/octet-stream"
+
+
+def _view_media(*, path: str) -> str:
+    """Attach a media file to this tool call's result so the model perceives
+    it on the next iteration. v1: images only (PNG/JPEG/WebP/GIF).
+
+    Appends to `current_context().pending_attachments`; the runtime drains
+    that list into the ToolResult's `attachments` field after the tool
+    returns. Returns a short text ack describing what was attached.
+    """
+    ctx = current_context()
+    full = Path(path).expanduser()
+    if not full.is_file():
+        raise ToolError(f"not a file: {path}")
+    mime = _detect_mime(full)
+    kind = _SUPPORTED_MEDIA_MIMES_V1.get(mime)
+    if kind is None:
+        raise ToolError(
+            f"unsupported media type {mime!r} for v1 — images only "
+            "(PNG/JPEG/WebP/GIF). PDF/audio/video coming in later phases."
+        )
+    # Register the attachment on the context — the runtime will fold it
+    # into the ToolResult the provider sees on the next iteration.
+    if ctx.pending_attachments is None:
+        ctx.pending_attachments = []
+    ctx.pending_attachments.append(
+        {"type": kind, "path": str(full.resolve()), "mime": mime}
+    )
+    size = full.stat().st_size
+    return (
+        f"attached {kind} {full.name!r} ({mime}, {size} bytes) to this "
+        "tool call's result; the model will see it on the next iteration"
+    )
+
+
+_register(
+    ToolSchema(
+        name="view_media",
+        description=(
+            "Load a media file and attach it to this tool call's result so "
+            "the model perceives it on the next iteration. Use this when you "
+            "need the model to actually SEE an image (rather than just "
+            "reading its path or filename). `path` can be absolute or "
+            "workspace-relative. Currently supports images only: PNG, JPEG, "
+            "WebP, GIF. Audio, video, and PDF support may follow. If the "
+            "model your agent is running on can't process this media type, "
+            "the next provider call will error — don't retry with the same "
+            "media; find a text-based alternative."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+            },
+            "required": ["path"],
+        },
+    ),
+    _view_media,
 )
 
 
@@ -1079,6 +1360,14 @@ def schemas() -> list[ToolSchema]:
 
 
 async def execute(name: str, args: dict[str, Any], *, ctx: ToolContext) -> tuple[str, bool]:
+    """Run a tool. Returns `(output_text, is_error)`.
+
+    Media attachments the tool registered via `ctx.pending_attachments`
+    (see view_media) are left on the context object for the caller to
+    drain. Keeping the return signature 2-tuple preserves backwards
+    compatibility with all existing callers (including every skill-
+    testing seam).
+    """
     # MCP-backed tools take a different path — no cwd change, no contextvar
     # (external process; no notion of Ark's current session).
     mcp_target = _resolve_mcp(name, ctx.agent, ctx.loaded_skills)

@@ -94,6 +94,24 @@ MIGRATIONS: list[tuple[int, str]] = [
     ),
     (
         5,
+        # Cron entries can be bound to a project, so their fires spawn sessions
+        # already attached to that project (system prompt gets the project
+        # stanza from turn 1, uploads land in the project's uploads dir, etc.).
+        # Nullable — existing crons keep firing project-less sessions unchanged.
+        # No FK: we intentionally allow a cron to reference a soft-deleted
+        # project without cascading. The scheduler handles that gracefully.
+        "ALTER TABLE crons ADD COLUMN project_id TEXT;",
+    ),
+    (
+        6,
+        # Per-cron override of the turn's token budget. When null, resolution
+        # falls back to AgentConfig.max_turn_tokens, then to the runtime's
+        # DEFAULT_TURN_TOKEN_BUDGET constant. Replaces the old hardcoded
+        # max_iterations=16 cap on the model→tools loop.
+        "ALTER TABLE crons ADD COLUMN max_tokens INTEGER;",
+    ),
+    (
+        7,
         # Opaque client-supplied session metadata (JSON object). Stored
         # server-side only and surfaced to skills via ToolContext.metadata —
         # the same unforgeable channel as session_id. NEVER rendered into

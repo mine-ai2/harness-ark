@@ -159,6 +159,13 @@ def test_talos_template_sets_32_under_a_64_ceiling(ark_home):
     (ark_home / "config.json").write_text(rendered)
     talos = config.load().agents["talos"]
     assert (talos.max_iterations, talos.max_iterations_ceiling) == (32, 64)
+    # Renamed upstream (druths/ark#8): a stale `max_tokens` key would fail
+    # config load; a missing one would silently drop Talos to 4096.
+    assert talos.max_output_tokens == 8192
+    # Token budget backstop (upstream 0ffe00d) sits well above what the
+    # 64-step ceiling can spend at a typical context — input_tokens counts
+    # cache reads, so the 500k default would end Talos turns around step 10.
+    assert talos.max_turn_tokens == 8_000_000
 
 
 # --- the loop ---------------------------------------------------------------
