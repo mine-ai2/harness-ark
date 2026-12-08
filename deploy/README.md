@@ -527,8 +527,7 @@ druths/ark` (the sync script adds the `upstream` remote if missing).
   - **Context efficiency** (mine-capstone#697: named context blocks,
     tool-result elision incl. attachment bytes, prompt caching + cache
     telemetry, GET `/context`) — [druths/ark#4](https://github.com/druths/ark/pull/4).
-  - **Mid-turn input** (`user_message_injected`, `done.undelivered`) and
-    progress ticks (mine-capstone#1414).
+  - **Mid-turn input** (`user_message_injected`, `done.undelivered`).
   - **Provider resilience:** 429/`upstream_unavailable` backoff, the
     `bad_request` bucket, partial-text save, read timeouts (#1413), and
     per-session model/effort overrides (#568).
