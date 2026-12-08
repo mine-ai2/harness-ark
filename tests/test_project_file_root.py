@@ -19,7 +19,7 @@ import pytest
 from ark import db, projects, runtime, tools
 from ark.config import AgentConfig, Config, ProviderConfig, ServerConfig
 from ark.tools import ToolContext
-from ark.types import AssistantTurnEnd, SharedFile, ToolCallEvent
+from ark.types import AssistantTurnEnd, SharedFile, ToolCallEvent, ToolResult
 
 
 def make_config(tmp_path):
@@ -165,6 +165,9 @@ def test_share_publishes_project_relative_path(ark_home, tmp_path):
     # `read_project_file` for a bound session.
     assert shared.path == "out/deck.pptx"
     assert shared.size == len(b"PK fake")
+    # Upstream's root discriminator is set from the root that matched, so
+    # clients pick the project download endpoint.
+    assert (shared.root, shared.project_id) == ("project", proj.id)
 
 
 def test_share_in_project_session_falls_back_to_workspace(ark_home, tmp_path):
@@ -244,3 +247,57 @@ def test_share_in_project_session_missing_file_errors(ark_home, tmp_path):
     )
     assert err is True
     assert "not a file" in output.lower()
+
+
+# ---------------------------------------------------------------------------
+# view_media resolves relative paths like the other file tools
+# ---------------------------------------------------------------------------
+
+_PNG = (
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+    b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\rIDATx\x9cc\xf8\x0f"
+    b"\x00\x00\x01\x01\x00\x05\x18\xd8N\x00\x00\x00\x00IEND\xaeB`\x82"
+)
+
+
+@pytest.mark.asyncio
+async def test_view_media_finds_an_upload_in_a_project_session(ark_home, tmp_path):
+    """Uploads in a project-bound session land in <project_root>/uploads/ and
+    the upload marker names `uploads/<file>` — view_media must resolve that
+    against the project root, not the server process's cwd."""
+    cfg = make_config(tmp_path)
+    conn = db.init_db()
+    proj = projects.create(conn, name="vm", root=str(tmp_path / "vm"))
+    (Path(proj.root) / "uploads").mkdir(parents=True, exist_ok=True)
+    (Path(proj.root) / "uploads" / "site.png").write_bytes(_PNG)
+    sid = runtime.create_session(conn, "scribe", "conversational", project_id=proj.id)
+
+    await _run(cfg, conn, sid, _ToolThenStop("view_media", {"path": "uploads/site.png"}))
+
+    (result,) = [m for m in runtime.load_history(conn, sid) if isinstance(m, ToolResult)]
+    assert result.is_error is False, result.output
+    [att] = result.attachments
+    assert att["mime"] == "image/png"
+    assert att["path"] == str((Path(proj.root) / "uploads" / "site.png").resolve())
+
+
+def test_view_media_relative_path_in_a_workspace_session(ark_home, tmp_path):
+    cfg = make_config(tmp_path)
+    conn = db.init_db()
+    (tmp_path / "ws" / "chart.png").write_bytes(_PNG)
+    sid = runtime.create_session(conn, "scribe", "conversational")
+    ctx = _ctx(conn, cfg, sid, tmp_path / "ws")
+    output, err = asyncio.run(tools.execute("view_media", {"path": "chart.png"}, ctx=ctx))
+    assert err is False, output
+    assert ctx.pending_attachments[0]["path"] == str((tmp_path / "ws" / "chart.png").resolve())
+
+
+def test_view_media_relative_traversal_is_refused(ark_home, tmp_path):
+    cfg = make_config(tmp_path)
+    conn = db.init_db()
+    (tmp_path / "secret.png").write_bytes(_PNG)
+    sid = runtime.create_session(conn, "scribe", "conversational")
+    ctx = _ctx(conn, cfg, sid, tmp_path / "ws")
+    output, err = asyncio.run(tools.execute("view_media", {"path": "../secret.png"}, ctx=ctx))
+    assert err is True
+    assert not ctx.pending_attachments

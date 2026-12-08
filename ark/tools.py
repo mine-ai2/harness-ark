@@ -932,6 +932,29 @@ def _shared_file_roots(ctx: "ToolContext") -> list[tuple[str, Path]]:
     return [("project", Path(proj.root)), workspace]
 
 
+def _find_relative_file(ctx: "ToolContext", path: str) -> tuple[Path, str]:
+    """Resolve a RELATIVE path the way the agent sees its files: against
+    `_shared_file_roots` in order (the project root first in a project-bound
+    session — the agent's cwd and where uploads land — then the workspace).
+    Returns (absolute path, root kind). Traversal outside every root is
+    reported as such, not as a misleading "missing file"."""
+    from . import workspace as ws
+
+    path_error: str | None = None
+    resolved_any = False
+    for kind, root in _shared_file_roots(ctx):
+        try:
+            candidate = ws.resolve(root, path)
+        except ws.WorkspaceError as e:
+            if path_error is None:
+                path_error = str(e)
+            continue
+        resolved_any = True
+        if candidate.is_file():
+            return candidate, kind
+    raise ToolError(path_error if not resolved_any and path_error else f"not a file: {path}")
+
+
 def _share_with_client(*, path: str, description: str = "") -> str:
     """Make a file in this agent's workspace OR this session's project
     root available to the client. Resolves `path` as:
@@ -993,25 +1016,7 @@ def _share_with_client(*, path: str, description: str = "") -> str:
         # Relative paths resolve against the agent's cwd first — the project
         # root in a project-bound session — then the workspace (fallback for
         # paths written before the cwd fix, mine-capstone#602).
-        path_error: str | None = None
-        resolved_any = False
-        for kind, root in _shared_file_roots(ctx):
-            try:
-                candidate_full = ws.resolve(root, path)
-            except ws.WorkspaceError as e:
-                if path_error is None:
-                    path_error = str(e)
-                continue
-            resolved_any = True
-            if candidate_full.is_file():
-                full, root_kind = candidate_full, kind
-                break
-        if full is None:
-            # Traversal escapes every root — report that, not a misleading
-            # "missing file".
-            raise ToolError(
-                path_error if not resolved_any and path_error else f"not a file: {path}"
-            )
+        full, root_kind = _find_relative_file(ctx, path)
 
     # Compute the root-relative path for the SharedFile row + wire frame.
     if root_kind == "workspace":
@@ -1137,6 +1142,11 @@ def _view_media(*, path: str) -> str:
     """
     ctx = current_context()
     full = Path(path).expanduser()
+    if not full.is_absolute():
+        # Relative paths resolve like every other file tool sees them — the
+        # project root first in a project-bound session (where uploads land),
+        # then the workspace — never against the server process's cwd.
+        full, _kind = _find_relative_file(ctx, path)
     if not full.is_file():
         raise ToolError(f"not a file: {path}")
     mime = _detect_mime(full)
@@ -1167,8 +1177,10 @@ _register(
             "Load a media file and attach it to this tool call's result so "
             "the model perceives it on the next iteration. Use this when you "
             "need the model to actually SEE an image (rather than just "
-            "reading its path or filename). `path` can be absolute or "
-            "workspace-relative. Currently supports images only: PNG, JPEG, "
+            "reading its path or filename) — e.g. an image the user uploaded "
+            "(`uploads/<name>`). `path` can be absolute or relative to your "
+            "current working directory (the project root in a project "
+            "session, your workspace otherwise). Currently supports images only: PNG, JPEG, "
             "WebP, GIF. Audio, video, and PDF support may follow. If the "
             "model your agent is running on can't process this media type, "
             "the next provider call will error — don't retry with the same "
