@@ -9,9 +9,9 @@
 #
 # Exits 0 with a message when the fork already contains upstream (no PR
 # possible or needed). On merge conflict it leaves the merge in progress
-# on the sync branch and prints resolution guidance — conflicts mean the
-# fork broke the additive-only rule (see deploy/README.md, "Upstream
-# sync") or upstream touched deploy/, and a human must decide.
+# on the sync branch and prints resolution guidance. Conflicts are
+# expected where upstream touches the ark/ core extensions this fork
+# carries (see deploy/README.md, "Upstream sync"); a human resolves them.
 #
 # Usage: deploy/scripts/sync-upstream.sh
 set -Eeuo pipefail
@@ -64,9 +64,10 @@ if ! git merge --no-edit "upstream/$UPSTREAM_BRANCH"; then
 sync-upstream.sh: MERGE CONFLICT — left in progress on $BRANCH.
 
 A conflict means the fork edited something upstream also changed. Per the
-fork rules (deploy/README.md, "Upstream sync"), MineAI-specifics live only
-in deploy/ and the talos-* workflows, so for conflicts under ark/ prefer
-the upstream side unless the change is one of the sanctioned extensions.
+fork rules (deploy/README.md, "Upstream sync"), prefer the upstream side
+for ark/ core unless the change is one of the listed fork extensions;
+where both changed the same lines, combine them. Run the full pytest suite
+and check ark/db.py migration numbering before opening the PR.
 
 Resolve, then:
   git add -A && git commit --no-edit

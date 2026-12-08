@@ -514,13 +514,33 @@ druths/ark` (the sync script adds the `upstream` remote if missing).
   tree may diverge from upstream.
 - Any change under `ark/` core must be an upstream-PR candidate — written
   as if druths/ark would merge it, never a MineAI-only hack.
-- The currently sanctioned core extensions are: real mid-turn cancel
-  (mine-capstone#485, branch `ark-real-cancel`), per-agent `max_tokens`
-  (mine-capstone#481, `talos-provisioning`), and the context-efficiency
-  set (mine-capstone#697: named context blocks, tool-result elision,
-  prompt caching + cache telemetry) — submitted upstream as
-  [druths/ark#4](https://github.com/druths/ark/pull/4) and carried here
-  until it lands.
+- Upstream has merged our real mid-turn cancel (druths/ark#6), session
+  metadata (#7) and per-agent `max_output_tokens` (#8, renamed from our
+  `max_tokens`); those are no longer fork extensions.
+- The core extensions this fork still carries (last reconciled in the
+  2026-12-08 sync, `sync/ark-2026-12-08`):
+  - **Turn limits:** the configurable tool-loop ceiling
+    (`max_iterations` / `max_iterations_ceiling`, session raise via
+    effort/metadata, `done.iterations`, mine-capstone#1423) runs ALONGSIDE
+    upstream's per-turn token budget — whichever trips first. Talos sets
+    `max_turn_tokens` high so the ceiling is the limit normal turns hit.
+  - **Context efficiency** (mine-capstone#697: named context blocks,
+    tool-result elision incl. attachment bytes, prompt caching + cache
+    telemetry, GET `/context`) — [druths/ark#4](https://github.com/druths/ark/pull/4).
+  - **Mid-turn input** (`user_message_injected`, `done.undelivered`) and
+    progress ticks (mine-capstone#1414).
+  - **Provider resilience:** 429/`upstream_unavailable` backoff, the
+    `bad_request` bucket, partial-text save, read timeouts (#1413), and
+    per-session model/effort overrides (#568).
+  - **run_command detach refusal** (`shell_guard.py`, #1418), the Talos
+    persona/skill hooks (#1420), and the project-root-first file root for
+    project sessions (#602) — which `share_with_client` and `view_media`
+    both use for relative paths.
+  - **Sync fixes worth offering upstream:** the fork-database migration
+    repair (`db._repair_fork_v5`, fork-only by nature), and one image
+    follow-up per parallel tool-result run on the OpenAI/OpenRouter path.
+  - Tool-result images use upstream's `attachments` (`view_media`); our
+    in-band `__ark_images__` path (druths/ark#5) is retired.
 
 **Process:** run [scripts/sync-upstream.sh](scripts/sync-upstream.sh) from
 any clean checkout. It fetches both remotes; if upstream is already
@@ -530,12 +550,17 @@ and opens a PR — CI (talos-test) validates the merged tree before it can
 land. Merge the PR like any other; never sync by pushing to `main`
 directly.
 
-**Conflicts** should not happen if the rules above hold (upstream doesn't
-touch `deploy/`; the fork doesn't touch `ark/`). If one occurs, the script
-leaves the merge in progress on the sync branch: prefer the upstream side
-for `ark/` core unless the conflicting change is a sanctioned extension,
-resolve, commit, push, and open the PR manually (the script prints the
-commands).
+**Conflicts** are now expected: the extensions above live in `ark/` core
+(`runtime.py` above all), so a sync whose upstream side touches the turn
+loop, provider adapters or config will conflict. The script leaves the
+merge in progress on the sync branch. Prefer the upstream side for `ark/`
+core unless the conflicting change is one of the extensions above; where
+both sides changed the same lines, combine them (the 2026-12-08 sync's
+merge commit message records how each area was combined). Run the full
+suite — test fakes must accept every keyword the runtime passes to
+`stream_turn` — then commit, push, and open the PR manually (the script
+prints the commands). Check `ark/db.py` numbering against upstream's
+before deploying: harness boxes keep their SQLite across deploys.
 
 ## Backups
 

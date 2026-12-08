@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased — upstream sync (druths/ark, through 2026-11-10)
+
+Merged upstream's 21 commits into the fork (`sync/ark-2026-12-08`). What
+changes for this deployment:
+
+- **Talos sees images.** Tool-result images moved to upstream's
+  `ToolResult.attachments` (read from disk at request time), which every
+  provider path carries — so `map.satellite` pictures now reach Talos on
+  OpenRouter, and the user's uploaded images reach it through the new
+  `view_media` tool. The fork's in-band `__ark_images__` path is gone.
+- **Both turn limits.** Upstream's per-turn token budget
+  (`error:token_budget_exceeded`) runs alongside the fork's configurable
+  `max_iterations` ceiling. Talos sets `max_turn_tokens: 8000000` because
+  `input_tokens` counts cache reads — the 500k default would end its turns
+  around step 10.
+- **Config rename.** `agents.<n>.max_tokens` → `max_output_tokens`
+  (upstream #8). The old key now fails config load instead of silently
+  falling back to 4096.
+- **Compaction, DateMarker, event_id, speed hints, TTFT metrics, project
+  binding, list_projects** — upstream features, new wire frames
+  (`compaction_*`, `date_marker`, `session_project_changed`) and an optional
+  `timezone` / `speed` on `user_message`. `/health` adds `view_media` and
+  `compaction` to `features`.
+- **Fixes made during the sync:** fork databases at user_version 5 are
+  repaired to upstream's numbering on start (would otherwise crash on
+  "duplicate column"); one image follow-up message per parallel tool-result
+  run on OpenAI/OpenRouter (upstream's per-result placement is rejected by
+  those APIs); `view_media` resolves relative paths project-root-first like
+  the other file tools; the compaction summarizer sees elided tool results;
+  `/context` counts real compactions; `user_message_injected` carries
+  `event_id`.
+
 ## Unreleased — configurable tool-loop ceiling (mine-capstone#1423)
 
 - **`agents.<name>.max_iterations`** (default `16`) replaces the hard-coded

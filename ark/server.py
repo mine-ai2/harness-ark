@@ -1171,7 +1171,14 @@ def create_app(config: Config) -> FastAPI:
 
 # Optional protocol capabilities advertised on GET /health. Append only —
 # deployed clients (mine-capstone's bridge) feature-detect on these names.
-HEALTH_FEATURES: tuple[str, ...] = ("mid_turn_input", "max_iterations_override")
+HEALTH_FEATURES: tuple[str, ...] = (
+    "mid_turn_input",
+    "max_iterations_override",
+    # Upstream sync (2026-12): image attachments reach the model on every
+    # provider path (view_media + skill attachments), and sessions compact.
+    "view_media",
+    "compaction",
+)
 
 
 def _check_bearer(header: str, expected: str) -> bool:
