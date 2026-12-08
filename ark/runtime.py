@@ -1360,6 +1360,7 @@ async def run_user_turn(
     project = session_project(conn, session_id)
 
     last_stop_reason: str | None = None
+
     def _llm_request() -> tuple[list[Message], str]:
         """(messages, system prompt) for the next provider call, rebuilt from
         durable history every time so injected mid-turn input and a
