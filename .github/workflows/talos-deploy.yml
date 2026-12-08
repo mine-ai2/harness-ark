@@ -50,7 +50,7 @@ jobs:
         # before its environment exists makes GitHub auto-create it
         # UNPROTECTED on the next run: no reviewer, any branch. Remove the
         # entry before tearing that harness down.
-        environment: [production, production-demo]
+        environment: [production, production-demo, production-console]
     uses: ./.github/workflows/talos-deploy-env.yml
     with:
       environment: ${{ matrix.environment }}
