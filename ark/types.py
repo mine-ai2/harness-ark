@@ -421,10 +421,12 @@ class UserMessageInjected:
     input) and was just drained into the model's history — after a
     tool-results batch, before the next provider call. ``client_message_id``
     echoes the id the client sent with its ``user_message`` (None if it sent
-    none)."""
+    none). ``row_id`` is the persisted UserText row (surfaces as
+    ``event_id`` on the wire, like every other persisted event)."""
 
     text: str
     client_message_id: str | None = None
+    row_id: int | None = None
 
 
 ProviderEvent = Union[

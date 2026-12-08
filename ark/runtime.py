@@ -1034,10 +1034,18 @@ async def compact_session(
     slice_idx = latest[0] + 1 if latest is not None else 0
 
     # Post-slice content that will be summarized. Also strip LLM-invisible kinds
-    # so the summarizer doesn't waste tokens on telemetry rows.
-    to_summarize: list[Message] = _rewrite_for_llm(
-        [m for m in history[slice_idx:] if not isinstance(m, _LLM_EXCLUDED)]
-    )
+    # so the summarizer doesn't waste tokens on telemetry rows, and elide old
+    # oversized tool results exactly as a turn would — the summarizer must not
+    # overflow on the very payloads elision keeps out of the turn's view.
+    post_slice = [m for m in history[slice_idx:] if not isinstance(m, _LLM_EXCLUDED)]
+    if agent.tool_result_max_bytes:
+        post_slice = elide_tool_results(
+            post_slice,
+            keep_turns=agent.tool_result_keep_turns,
+            elide_over=agent.tool_result_elide_over,
+            max_bytes=agent.tool_result_max_bytes,
+        )
+    to_summarize: list[Message] = _rewrite_for_llm(post_slice)
     if exclude_last > 0:
         to_summarize = to_summarize[:-exclude_last]
 
@@ -1074,6 +1082,7 @@ async def compact_session(
         provider_cfg.provider_type,
         api_key=provider_cfg.api_key,
         base_url=provider_cfg.base_url,
+        read_timeout_seconds=provider_cfg.read_timeout_seconds,
     )
 
     summary_text = ""
@@ -1399,12 +1408,13 @@ async def run_user_turn(
             # provider call follows; leftovers at turn end are reported as
             # `done.undelivered` by run_and_publish, never silently dropped.
             for queued in _drain_inbox(session_id):
-                append_message(
+                injected_id = append_message(
                     conn, session_id, UserText(text=queued["text"], mid_turn=True)
                 )
                 yield UserMessageInjected(
                     text=queued["text"],
                     client_message_id=queued["client_message_id"],
+                    row_id=injected_id,
                 )
         turn_messages, system = _llm_request()
         active = tools.active_schemas(agent, skills_for_session)
@@ -1857,11 +1867,14 @@ def event_to_wire(evt: RuntimeEvent | Message) -> dict:
             wire["max_iterations"] = evt.max_iterations
         return wire
     if isinstance(evt, UserMessageInjected):
-        return {
+        out = {
             "type": "user_message_injected",
             "client_message_id": evt.client_message_id,
             "text": evt.text,
         }
+        if evt.row_id is not None:
+            out["event_id"] = evt.row_id
+        return out
     if is_dataclass(evt):
         return {"type": type(evt).__name__, **asdict(evt)}
     return {"type": "unknown"}

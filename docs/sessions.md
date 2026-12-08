@@ -158,8 +158,9 @@ the dedupe is prompt-build-time only.
 `GET /agents/{name}/sessions/{sid}/context` returns the introspection
 view: `system_prompt_bytes`, `blocks[{name, bytes, seq}]` (deduped as
 rendered), `last_input_tokens`, `last_cached_input_tokens`,
-`context_window`, `compactions` (always `0` on this build — the field is
-kept for shape parity with upstream servers that compact).
+`context_window`, `compactions` (how many `CompactionSummary` rows the
+session has — see [Compaction](#compaction)) and `compaction_summary_bytes`
+(size of the latest summary folded into the system prompt, or `null`).
 
 ### Tool-result elision
 

@@ -19,7 +19,9 @@ from ark.types import (
     RunErrorEvent,
     SessionContext,
     TextDelta,
+    ToolCall,
     ToolCallEvent,
+    ToolResult,
     TurnMetrics,
     TurnUsageEvent,
     UserText,
@@ -562,3 +564,37 @@ def test_wire_format_for_compaction_events():
                                context_window=1000)
     ) == {"type": "compaction_skipped", "reason": "disabled:x",
           "input_tokens": 900, "context_window": 1000}
+
+
+@pytest.mark.asyncio
+async def test_summarizer_sees_old_oversized_tool_results_elided(ark_home, tmp_path):
+    """Fork context-efficiency × upstream compaction: the summarizer gets the
+    same elided view a turn would, so a session full of large tool results
+    can't overflow the summarizer call that is meant to rescue it."""
+    cfg = _cfg(tmp_path)
+    conn = db.init_db()
+    sid = runtime.create_session(conn, "scribe", "conversational")
+    big = "x" * 70_000
+    runtime.append_message(conn, sid, UserText(text="pull the wells"))
+    runtime.append_message(conn, sid, ToolCall(id="t1", name="wells.search", input={}))
+    runtime.append_message(conn, sid, ToolResult(call_id="t1", output=big, name="wells.search"))
+    runtime.append_message(conn, sid, AssistantText(text="got them"))
+    runtime.append_message(conn, sid, UserText(text="turn 2"))
+    runtime.append_message(conn, sid, AssistantText(text="ok"))
+    runtime.append_message(conn, sid, UserText(text="turn 3"))
+    runtime.append_message(conn, sid, AssistantText(text="ok"))
+
+    provider = _ScriptedProvider(
+        [[TextDelta(text="summary"), AssistantTurnEnd(text="summary", stop_reason="end")]]
+    )
+    async for _ in runtime.compact_session(
+        conn=conn, config=cfg, agent=cfg.agents["scribe"], session_id=sid,
+        reason="test", provider_factory=_factory(provider),
+    ):
+        pass
+
+    (result,) = [m for m in provider.calls[0]["messages"] if isinstance(m, ToolResult)]
+    assert result.output.startswith("[tool result elided: 70000 bytes")
+    # The durable row is untouched — elision is view-only.
+    (row,) = [m for m in runtime.load_history(conn, sid) if isinstance(m, ToolResult)]
+    assert row.output == big

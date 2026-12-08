@@ -739,7 +739,7 @@ def create_app(config: Config) -> FastAPI:
         if agent is None or not runtime.session_exists(conn, sid, name):
             raise HTTPException(404, "unknown session")
         from .models import context_window_for
-        from .types import SessionContext, TurnMetrics
+        from .types import CompactionSummary, SessionContext, TurnMetrics
 
         history = runtime.load_history(conn, sid)
         contexts = [m for m in history if isinstance(m, SessionContext)]
@@ -748,8 +748,13 @@ def create_app(config: Config) -> FastAPI:
             if isinstance(m, TurnMetrics):
                 latest = m
                 break
+        summaries = [m for m in history if isinstance(m, CompactionSummary)]
+        summary_text = summaries[-1].text if summaries else None
         project = runtime.session_project(conn, sid)
-        system = runtime.system_prompt(agent, contexts, project=project)
+        # Same prompt the next turn builds (the latest summary is folded in).
+        system = runtime.system_prompt(
+            agent, contexts, project=project, compaction_summary=summary_text
+        )
         # Blocks exactly as the prompt renders them: named = last text at
         # first position; unnamed additive.
         latest_by_name = {c.name: c.text for c in contexts if c.name}
@@ -774,9 +779,10 @@ def create_app(config: Config) -> FastAPI:
             "last_input_tokens": latest.input_tokens if latest else None,
             "last_cached_input_tokens": latest.cached_input_tokens if latest else None,
             "context_window": context_window_for(agent.model, agent.max_context_tokens),
-            # This build has no automatic compaction — the field is kept so
-            # clients see one shape against fork and upstream servers.
-            "compactions": 0,
+            "compactions": len(summaries),
+            "compaction_summary_bytes": (
+                len(summary_text.encode("utf-8")) if summary_text is not None else None
+            ),
         }
 
     # ------------------------------------------------------------------

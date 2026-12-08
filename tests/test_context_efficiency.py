@@ -9,6 +9,7 @@ from ark import runtime
 from ark.config import AgentConfig, Config, ProviderConfig, ServerConfig
 from ark.server import create_app
 from ark.types import (
+    CompactionSummary,
     SessionContext,
     ToolCall,
     ToolResult,
@@ -215,6 +216,16 @@ def test_context_endpoint_reports_blocks_and_usage(ark_home, tmp_path):
     assert body["last_input_tokens"] == 5200
     assert body["last_cached_input_tokens"] == 4000
     assert body["compactions"] == 0
+    assert body["compaction_summary_bytes"] is None
+    # After a compaction the count and the folded-in summary show up.
+    before = body["system_prompt_bytes"]
+    runtime.append_message(
+        app.state.conn, sid, CompactionSummary(text="the story so far", reason="test")
+    )
+    body = client.get(f"/agents/scribe/sessions/{sid}/context", headers=H).json()
+    assert body["compactions"] == 1
+    assert body["compaction_summary_bytes"] == len("the story so far")
+    assert body["system_prompt_bytes"] > before
     blocks = body["blocks"]
     assert len(blocks) == 2  # focus (deduped) + unnamed
     focus = next(b for b in blocks if b["name"] == "focus")
