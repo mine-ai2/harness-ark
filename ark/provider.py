@@ -755,31 +755,37 @@ def to_openai_messages(system: str, messages: list[Message]) -> list[dict[str, A
                 entry["tool_calls"] = tool_calls
             out.append(entry)
         elif isinstance(m, ToolResult):
-            out.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": m.call_id,
-                    "content": m.output if not m.is_error else f"ERROR: {m.output}",
-                }
-            )
-            # Multimodal: OpenAI's `tool` role content is text-only, so an
-            # image attached by the tool goes out as a FOLLOW-UP user message
-            # (image blocks + a short text pointer back to the tool_call_id)
-            # right after the tool_result. OpenRouter translates this to the
-            # routed model's native shape (e.g., Anthropic's image blocks on
-            # a user turn). Also covers any OpenAI-compatible gateway.
-            if m.attachments:
-                content_parts: list[dict[str, Any]] = [
-                    {"type": "text",
-                     "text": f"[attached by tool_call {m.call_id}]"}
+            # Multimodal: OpenAI's `tool` role content is text-only, so images
+            # attached by tools go out as ONE follow-up user message (a short
+            # text pointer back to each tool_call_id + its image blocks) AFTER
+            # the whole run of tool messages. Emitting it after each tool
+            # message would split a parallel-call batch, and OpenAI-style APIs
+            # reject a non-`tool` message between an assistant's tool_calls
+            # and their results. OpenRouter translates the follow-up to the
+            # routed model's native shape. Same grouping as the Gemini path.
+            follow_up: list[dict[str, Any]] = []
+            while i < n and isinstance(messages[i], ToolResult):
+                tr = messages[i]
+                out.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tr.call_id,
+                        "content": tr.output if not tr.is_error else f"ERROR: {tr.output}",
+                    }
+                )
+                images = [
+                    img
+                    for img in (_openai_image_block(att) for att in tr.attachments)
+                    if img is not None
                 ]
-                for att in m.attachments:
-                    img = _openai_image_block(att)
-                    if img is not None:
-                        content_parts.append(img)
-                if len(content_parts) > 1:
-                    out.append({"role": "user", "content": content_parts})
-            i += 1
+                if images:
+                    follow_up.append(
+                        {"type": "text", "text": f"[attached by tool_call {tr.call_id}]"}
+                    )
+                    follow_up.extend(images)
+                i += 1
+            if follow_up:
+                out.append({"role": "user", "content": follow_up})
         else:  # pragma: no cover
             raise TypeError(f"unknown message: {type(m).__name__}")
     return out

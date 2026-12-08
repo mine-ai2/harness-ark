@@ -232,3 +232,31 @@ def test_usage_chunk_cached_details_parsed():
     assert usage.input_tokens == 5_000
     assert usage.cached_input_tokens == 4_200
     assert usage.cache_write_tokens == 300
+
+
+def test_parallel_tool_results_keep_their_block_when_one_carries_an_image(tmp_path):
+    """OpenAI-style APIs require every `tool` message answering an assistant's
+    tool_calls to follow it directly. With parallel calls, the image follow-up
+    must come AFTER the whole run of tool messages — one user message for the
+    run — never between two of them (a 400 on OpenAI and OpenRouter)."""
+    img = tmp_path / "x.png"
+    img.write_bytes(b"ABC")
+    att = {"type": "image", "path": str(img), "mime": "image/png"}
+    out = to_openai_messages(
+        "",
+        [
+            ToolCall(id="a", name="map.satellite", input={}),
+            ToolCall(id="b", name="wells.search", input={}),
+            ToolCall(id="c", name="view_media", input={}),
+            ToolResult(call_id="a", output="{}", attachments=[att]),
+            ToolResult(call_id="b", output="[]"),
+            ToolResult(call_id="c", output="ok", attachments=[att]),
+        ],
+    )
+    roles = [m["role"] for m in out]
+    assert roles == ["assistant", "tool", "tool", "tool", "user"]
+    assert [m["tool_call_id"] for m in out[1:4]] == ["a", "b", "c"]
+    follow_up = out[4]["content"]
+    pointers = [p["text"] for p in follow_up if p["type"] == "text"]
+    assert pointers == ["[attached by tool_call a]", "[attached by tool_call c]"]
+    assert [p["type"] for p in follow_up].count("image_url") == 2
