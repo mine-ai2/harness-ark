@@ -6,10 +6,11 @@ import asyncio
 import json
 import re
 import sqlite3
+import sys
 import time
 import uuid
 from pathlib import Path
-from typing import AsyncIterator
+from typing import Any, AsyncIterator
 
 from dataclasses import asdict, is_dataclass
 
@@ -19,8 +20,16 @@ from .provider import AnthropicProvider, Provider
 from .types import (
     AssistantText,
     AssistantTurnEnd,
+    CompactionCompletedEvent,
+    CompactionFailedEvent,
+    CompactionSkippedEvent,
+    CompactionStartedEvent,
+    CompactionSummary,
+    DateMarker,
+    DateMarkerEvent,
     Message,
     Project,
+    ProjectAssignmentChanged,
     RunEnd,
     RunError,
     RunErrorEvent,
@@ -40,6 +49,14 @@ from .types import (
     message_from_row,
     message_to_row,
 )
+
+
+# Default per-turn cumulative token budget (input + output summed across
+# iterations of the model→tools loop). Replaces the old hardcoded
+# max_iterations=16 cap. Generous by design — ordinary turns run
+# 5–25k total; a runaway hitting 500k is almost certainly broken. Overrides:
+# AgentConfig.max_turn_tokens (per-agent) and crons.max_tokens (per-cron).
+DEFAULT_TURN_TOKEN_BUDGET = 500_000
 
 
 # ---------------------------------------------------------------------------
@@ -78,6 +95,62 @@ def make_provider(
 
         return GoogleProvider(api_key=api_key, base_url=base_url)
     raise ValueError(f"unsupported provider_type: {provider_type}")
+
+
+def provider_class_for(provider_type: str) -> type[Provider]:
+    """Return the Provider class for a provider_type without instantiating.
+    Used to query DEFAULT_SPEED_HINTS for the merged hint map on
+    GET /agents/{name}, where no API call is being made."""
+    from .provider import GoogleProvider, OpenAIProvider, OpenRouterProvider
+
+    if provider_type == "anthropic":
+        return AnthropicProvider
+    if provider_type == "openai":
+        return OpenAIProvider
+    if provider_type == "openrouter":
+        return OpenRouterProvider
+    if provider_type == "google":
+        return GoogleProvider
+    raise ValueError(f"unsupported provider_type: {provider_type}")
+
+
+def effective_speed_hints(
+    agent: AgentConfig, provider_type: str
+) -> dict[str, dict[str, Any] | None]:
+    """Resolve the merged `hint -> options` map for an agent + provider.
+
+    Semantics (per docs/sessions.md):
+    - Missing from agent.speed_hints → use the provider-type's baseline
+      (e.g. OpenRouter's built-in `fast → {provider_sort: "latency"}`).
+    - Agent key with dict value → overrides the baseline for that hint.
+    - Agent key with None value → explicitly disables the baseline (hint
+      is a no-op even though the provider has a default).
+    """
+    baseline = dict(provider_class_for(provider_type).DEFAULT_SPEED_HINTS)
+    merged: dict[str, dict[str, Any] | None] = {k: dict(v) for k, v in baseline.items()}
+    if agent.speed_hints:
+        for hint, override in agent.speed_hints.items():
+            merged[hint] = None if override is None else dict(override)
+    return merged
+
+
+def resolve_speed_options(
+    agent: AgentConfig, provider_type: str, hint: str | None
+) -> dict[str, Any] | None:
+    """Options the adapter should apply for THIS turn given the client hint.
+
+    Returns a dict of structured options (the shape the adapter's
+    `_build_extra_body` expects), or None if no options apply — either
+    because no hint was sent, the agent disabled it, or the provider
+    has nothing to say about that hint.
+    """
+    if not hint:
+        return None
+    merged = effective_speed_hints(agent, provider_type)
+    options = merged.get(hint)
+    if not options:  # covers None (disabled) and {} (no-op)
+        return None
+    return dict(options)
 
 
 # ---------------------------------------------------------------------------
@@ -199,17 +272,26 @@ def load_history(conn: sqlite3.Connection, session_id: str) -> list[Message]:
     return [message_from_row(r["role"], json.loads(r["content_json"])) for r in rows]
 
 
-def append_message(conn: sqlite3.Connection, session_id: str, msg: Message) -> None:
+def append_message(conn: sqlite3.Connection, session_id: str, msg: Message) -> int:
+    """Append `msg` to the session's message log and return the new row's
+    globally-monotonic `id` (autoincrement on `messages.id`).
+
+    That id is the same one `GET /events` exposes as `next_since_id`, so
+    live events published via the broker can carry the same identifier
+    downstream clients see on catch-up — enabling deterministic dedupe
+    across the live-WS and catch-up-REST surfaces (see docs/sessions.md's
+    "Event ids" section)."""
     role, content = message_to_row(msg)
     next_seq = conn.execute(
         "SELECT COALESCE(MAX(seq), -1) + 1 FROM messages WHERE session_id = ?",
         (session_id,),
     ).fetchone()[0]
-    conn.execute(
+    cur = conn.execute(
         "INSERT INTO messages(session_id, seq, role, content_json, created_at) "
         "VALUES (?,?,?,?,?)",
         (session_id, next_seq, role, json.dumps(content), now_ms()),
     )
+    return int(cur.lastrowid)
 
 
 # ---------------------------------------------------------------------------
@@ -221,15 +303,23 @@ def system_prompt(
     agent: AgentConfig,
     contexts: list[SessionContext] | None = None,
     project: Project | None = None,
+    compaction_summary: str | None = None,
+    client_timezone: str | None = None,
 ) -> str:
     """Build the system prompt.
+
+    `client_timezone` is the IANA zone name the current turn's client
+    supplied (or None/UTC). The Environment stanza's "today's date" line
+    is rendered in that zone, with UTC also shown parenthetically when
+    the two differ.
 
     Layers (top to bottom):
       1. The user's `session_context.md` — agent identity / persona
       2. The Environment stanza — runtime facts (workspace path, available
-         file/shell/upload helpers)
+         file/shell/upload helpers, today's date)
       3. Project framing — only when this session is bound to a project
       4. Any client-supplied SessionContext messages, concatenated in order
+      5. Prior-conversation summary — only after a compaction has occurred
     """
 
     ctx_path = paths.agent_dir(agent.name) / "session_context.md"
@@ -238,11 +328,29 @@ def system_prompt(
         if ctx_path.exists()
         else f"You are {agent.name}, an agent in the Ark harness."
     )
+    from datetime import datetime, timezone as _tz
+    today_utc = datetime.now(_tz.utc).date().isoformat()
+    tz_label = _coerce_tz(client_timezone)
+    if tz_label == "UTC":
+        date_line = (
+            f"- Today's date (UTC): {today_utc}. Your training data has a cutoff; "
+            "treat this field as the ground truth for \"today\" and defer to "
+            "`get_current_time` when you need the exact wall-clock time.\n"
+        )
+    else:
+        local_date = _now_local_date(tz_label)
+        date_line = (
+            f"- Today's date ({tz_label}): {local_date}  (UTC: {today_utc}). "
+            "Your training data has a cutoff; treat this field as the ground "
+            "truth for \"today\" and defer to `get_current_time` (returns UTC) "
+            "when you need the exact wall-clock time.\n"
+        )
     env = (
         "\n\n---\n"
         "Environment (managed by the Ark harness, do not invent paths):\n"
         f"- Your name: {agent.name}\n"
         f"- Your workspace directory: {agent.workspace}\n"
+        f"{date_line}"
         "- File and shell tools (read_file, write_file, list_files, run_command) "
         "operate on real paths on this server. The current working directory for "
         "each tool call is your workspace above. When in doubt about where a file "
@@ -304,6 +412,16 @@ def system_prompt(
                 + joined
                 + "\n"
             )
+    if compaction_summary and compaction_summary.strip():
+        out += (
+            "\n\n---\n"
+            "Prior conversation (summarized — this is your memory of everything "
+            "that happened in this session before the messages that follow. Treat "
+            "it as authoritative; the underlying turns have been dropped from "
+            "your active context):\n"
+            + compaction_summary.strip()
+            + "\n"
+        )
     return out
 
 
@@ -337,36 +455,21 @@ def append_context(
     return total, replaced
 
 
-def split_tool_images(output: str) -> "tuple[str, list[dict[str, str]] | None]":
-    """Pop the in-band ``__ark_images__`` attachment a skill may embed in a
-    JSON tool result (the mineai_tools image protocol) — the images ride the
-    ToolResult as first-class content blocks, never as base64 text the model
-    would read as prose. Anything unparseable passes through untouched."""
-    if '"__ark_images__"' not in output:
-        return output, None
-    import json as _json
-
+def _attachment_bytes(att: dict) -> int:
+    """Bytes an attachment adds to the provider request: its file base64
+    encoded (attachments are read from disk at message-build time). A file
+    that is gone costs nothing — the provider adapters skip it too."""
     try:
-        body = _json.loads(output)
-    except ValueError:
-        return output, None
-    if not isinstance(body, dict):
-        return output, None
-    raw = body.pop("__ark_images__", None)
-    images = [
-        {"media_type": str(i.get("media_type") or "image/png"), "data_b64": i["data_b64"]}
-        for i in (raw if isinstance(raw, list) else [])
-        if isinstance(i, dict) and isinstance(i.get("data_b64"), str) and i["data_b64"]
-    ]
-    if not images:
-        return output, None
-    return _json.dumps(body), images
+        size = Path(att.get("path") or "").stat().st_size
+    except (OSError, ValueError):
+        return 0
+    return (size + 2) // 3 * 4
 
 
 def _tool_result_bytes(m: ToolResult) -> int:
     size = len(m.output.encode("utf-8")) if isinstance(m.output, str) else 0
-    for img in m.images or []:
-        size += len(img.get("data_b64", ""))
+    for att in m.attachments or []:
+        size += _attachment_bytes(att)
     return size
 
 
@@ -384,8 +487,10 @@ def elide_tool_results(
     ``elide_over`` with a short stub naming the tool and call id. A
     per-turn trim would change the prompt prefix every turn and bust the
     provider prompt cache — one bulk pass keeps it warm between passes.
-    Attached images count toward both thresholds and are dropped with the
-    stub (they dwarf any text payload)."""
+    Attachments (images from `view_media` or a skill) count toward both
+    thresholds at their base64 size and are dropped with the stub — a
+    `view_media` result is a ~100-byte acknowledgement whose image would
+    otherwise be re-sent on every turn."""
 
     total = sum(
         _tool_result_bytes(m)
@@ -411,7 +516,9 @@ def elide_tool_results(
             and _tool_result_bytes(m) > elide_over
         ):
             size = _tool_result_bytes(m)
-            dropped = f" (+{len(m.images)} image(s) dropped)" if m.images else ""
+            dropped = (
+                f" (+{len(m.attachments)} attachment(s) dropped)" if m.attachments else ""
+            )
             out.append(
                 ToolResult(
                     call_id=m.call_id,
@@ -462,6 +569,60 @@ def _readable_provider_message(raw: str) -> str:
     return raw
 
 
+def set_session_project(
+    conn: sqlite3.Connection,
+    session_id: str,
+    new_project_id: str | None,
+) -> tuple[Project | None, Project | None, int] | None:
+    """Change a session's project binding. Returns
+    ``(from_project, to_project, marker_row_id)`` on a real change, or
+    ``None`` when the assignment is unchanged (idempotent no-op — caller
+    can treat as success without emitting a marker).
+
+    Also appends a `ProjectAssignmentChanged` marker to session history so
+    the next turn's LLM message list shows the transition, and clients can
+    render a "project changed" divider in the timeline. `marker_row_id` is
+    the persisted row's `messages.id`; the endpoint attaches it as
+    `event_id` on the broker `session_project_changed` frame.
+
+    Callers should have already validated: session exists, agent owns it,
+    the new project exists and is not soft-deleted, and no pending tool
+    calls in history."""
+
+    row = conn.execute(
+        "SELECT project_id FROM sessions WHERE id = ?", (session_id,)
+    ).fetchone()
+    if row is None:
+        raise ValueError(f"session {session_id} not found")
+    current_project_id: str | None = row["project_id"]
+    if current_project_id == new_project_id:
+        return None  # idempotent no-op
+
+    from_project = (
+        projects.get(conn, current_project_id) if current_project_id else None
+    )
+    to_project = projects.get(conn, new_project_id) if new_project_id else None
+
+    conn.execute(
+        "UPDATE sessions SET project_id = ? WHERE id = ?",
+        (new_project_id, session_id),
+    )
+    marker_id = append_message(
+        conn,
+        session_id,
+        ProjectAssignmentChanged(
+            from_project_id=current_project_id,
+            to_project_id=new_project_id,
+            from_project_name=from_project.name if from_project else None,
+            to_project_name=to_project.name if to_project else None,
+            from_root=from_project.root if from_project else None,
+            to_root=to_project.root if to_project else None,
+            changed_at=now_ms(),
+        ),
+    )
+    return from_project, to_project, marker_id
+
+
 def classify_provider_error(exc: Exception) -> tuple[str, str]:
     """Map a provider exception to (code, message) for client surfacing.
 
@@ -480,11 +641,19 @@ def classify_provider_error(exc: Exception) -> tuple[str, str]:
     overloaded upstream. Nothing about the request was wrong, so it is
     retried like a rate limit when nothing has streamed yet
     (mine-capstone#1413).
+
+    The returned message always carries the exception class name plus any
+    structured detail the SDK exposes (status code, request id). Without
+    this, a bare provider 5xx surfaces as "Internal Server Error" with no
+    breadcrumbs; with it, the same error becomes
+    "APIStatusError [status=500]: Internal Server Error (request_id=req_...)".
     """
 
     name = type(exc).__name__
     raw = _readable_provider_message(str(exc))
     low = raw.lower()
+    message = _format_provider_error_message(exc, name, raw)
+
     context_hits = (
         "context_length_exceeded",
         "context length",
@@ -496,9 +665,9 @@ def classify_provider_error(exc: Exception) -> tuple[str, str]:
         "maximum context length",
     )
     if any(k in low for k in context_hits):
-        return "context_too_long", raw
+        return "context_too_long", message
     if "RateLimit" in name or "rate limit" in low or "rate_limit" in low or "429" in raw:
-        return "rate_limit", raw
+        return "rate_limit", message
     if (
         "Authentication" in name
         or "Unauthorized" in name
@@ -506,7 +675,7 @@ def classify_provider_error(exc: Exception) -> tuple[str, str]:
         or "invalid api key" in low
         or "invalid_api_key" in low
     ):
-        return "auth", raw
+        return "auth", message
     # Checked AFTER rate_limit/auth so a 429 or 401 keeps its specific code.
     # Matched on the ORIGINAL string: the readable message rarely repeats the
     # status code that identifies the class of failure.
@@ -523,19 +692,434 @@ def classify_provider_error(exc: Exception) -> tuple[str, str]:
         or "bad request" in original_low
         or "request was rejected" in original_low
     ):
-        return "bad_request", raw
+        return "bad_request", message
     # Checked LAST, and never for a 4xx: OpenRouter wraps a rejected request
     # in the same "Provider returned error" envelope as a failed upstream, and
     # only the status tells them apart. Retrying a 4xx cannot help.
     if _CLIENT_STATUS_RE.search(original_low):
-        return "other", raw
+        return "other", message
     if (
         any(k in name for k in _UPSTREAM_ERROR_NAMES)
         or any(k in original_low for k in _UPSTREAM_ERROR_PHRASES)
         or _UPSTREAM_STATUS_RE.search(original_low)
     ):
-        return "upstream_unavailable", raw
-    return "other", raw
+        return "upstream_unavailable", message
+    return "other", message
+
+
+def _format_provider_error_message(exc: Exception, name: str, raw: str) -> str:
+    """Enrich a provider exception with structured detail via duck typing.
+
+    We don't want to import anthropic/openai/google-genai exception classes
+    here — that would couple the runtime to specific SDK versions. Instead
+    we look for common attributes on the exception object (`status_code`,
+    `request_id`, `response.headers`) that those SDKs happen to expose,
+    and include whatever's present.
+    """
+    status_code = getattr(exc, "status_code", None)
+    request_id = getattr(exc, "request_id", None)
+    if not request_id:
+        response = getattr(exc, "response", None)
+        if response is not None:
+            try:
+                headers = getattr(response, "headers", None) or {}
+                # OpenAI and Anthropic both use `x-request-id`; some
+                # gateways use bare `request-id`.
+                request_id = (
+                    headers.get("x-request-id")
+                    or headers.get("request-id")
+                    or headers.get("x-anthropic-request-id")
+                )
+            except Exception:  # noqa: BLE001
+                request_id = None
+
+    prefix = name
+    if status_code is not None:
+        prefix += f" [status={status_code}]"
+    out = f"{prefix}: {raw}" if raw else prefix
+    if request_id:
+        out += f" (request_id={request_id})"
+    return out
+
+
+def _log_error_traceback(prefix: str) -> None:
+    """Log the current exception's traceback to stderr with a session-scoped
+    prefix. Called from error-handling branches so an operator running
+    `docker compose logs ark | grep <session-id>` can find the whole stack
+    even when the wire message is thin."""
+    import traceback
+
+    print(prefix, file=sys.stderr)
+    traceback.print_exc(file=sys.stderr)
+
+
+# ---------------------------------------------------------------------------
+# Compaction
+# ---------------------------------------------------------------------------
+
+
+_SUMMARIZER_SYSTEM_PROMPT = """You are producing a summary of a prior conversation to preserve context that will be dropped from the model's active memory.
+
+Include:
+- Names, facts, and decisions from the conversation.
+- Files referenced by path (created, modified, uploaded, shared).
+- Code snippets discussed or written — paraphrase the logic; preserve file paths and function names.
+- Commitments the assistant made to the user.
+- Open questions and next steps.
+- Any tool use that produced significant results.
+
+Omit:
+- Persona instructions or environment facts (those are provided separately).
+- Small talk or greetings.
+- Verbatim repetition of long tool outputs — summarize their essence.
+
+Be complete over concise. The assistant will rely on this summary as its only memory of what happened before, so err toward including detail. Do not preface with "Here is a summary" — just write the summary."""
+
+
+# LLM-invisible message kinds. Persisted in history for audit/replay/telemetry,
+# but stripped before the message list is sent to the provider. Compaction
+# summaries are excluded because their text is folded into the system prompt
+# via the compaction slice logic instead. SharedFile is excluded for a
+# correctness reason: `share_with_client` appends its row from INSIDE
+# tools.execute, i.e. between the assistant's ToolCall and the ToolResult, and
+# a second share in one turn would split the tool-call cluster into a
+# malformed `tool` message with no preceding assistant tool call (seen in
+# production on Kimi K3 and Gemini). The ToolResult already tells the model
+# the file was shared; clients still get the rows and file_available events.
+_LLM_EXCLUDED = (SessionContext, TurnMetrics, RunError, CompactionSummary, SharedFile)
+
+
+def _coerce_tz(name: str | None) -> str:
+    """Return a validated IANA zone name, or 'UTC' if `name` is None,
+    empty, or not parseable. Centralises the per-turn fallback semantics
+    so callers (date-marker + env stanza) can't disagree."""
+    if not name:
+        return "UTC"
+    try:
+        from zoneinfo import ZoneInfo
+        ZoneInfo(name)
+        return name
+    except Exception:  # noqa: BLE001
+        return "UTC"
+
+
+def _now_local_date(tz_name: str) -> str:
+    """Current date in the named zone (ISO YYYY-MM-DD). Falls back to UTC
+    if the zone can't be resolved (shouldn't happen if the caller used
+    `_coerce_tz` first, but defensive)."""
+    from datetime import datetime, timezone as _tz
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo(tz_name)).date().isoformat()
+    except Exception:  # noqa: BLE001
+        return datetime.now(_tz.utc).date().isoformat()
+
+
+def _maybe_insert_date_marker(
+    conn: sqlite3.Connection, session_id: str, client_tz: str | None = None,
+) -> DateMarkerEvent | None:
+    """If this is a conversational session and the previous UserText's
+    date (as computed in `client_tz`) differs from today's date (same
+    zone), insert a DateMarker row and return a DateMarkerEvent carrying
+    its row_id. Otherwise return None.
+
+    `client_tz` is the IANA zone name the current turn's client supplied
+    (via the `timezone` field on the `user_message` frame). Both ends of
+    the comparison use this zone — "from the client's current frame of
+    reference, has the date changed?" Falls back to UTC when None or
+    unparseable (see `_coerce_tz`).
+
+    Scope limits for v1 — see docs/sessions.md § Date markers:
+    - Conversational sessions only (cron/heartbeat have their own temporal
+      framing baked into their session kind).
+    - Calendar-date granularity only (no elapsed-hour trigger).
+    - Compared against the previous `UserText` row, not just any message
+      (so cron-fired `post_to_session` activity between user turns doesn't
+      hide the "user came back" signal).
+    """
+    from datetime import datetime, timezone as _tz
+
+    tz_name = _coerce_tz(client_tz)
+    kind_row = conn.execute(
+        "SELECT kind FROM sessions WHERE id = ?", (session_id,)
+    ).fetchone()
+    if kind_row is None or kind_row["kind"] != "conversational":
+        return None
+    prev = conn.execute(
+        "SELECT created_at FROM messages "
+        "WHERE session_id = ? AND role = 'user' "
+        "ORDER BY seq DESC LIMIT 1",
+        (session_id,),
+    ).fetchone()
+    if prev is None:
+        return None  # first turn — nothing to compare against
+
+    # Interpret BOTH ends in the current turn's zone.
+    try:
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo(tz_name)
+    except Exception:  # noqa: BLE001
+        tz = _tz.utc
+        tz_name = "UTC"
+    prev_date = datetime.fromtimestamp(prev["created_at"] / 1000, tz=tz).date()
+    now_date = datetime.now(tz).date()
+    if prev_date == now_date:
+        return None
+    elapsed = (now_date - prev_date).days
+    marker = DateMarker(
+        from_date=prev_date.isoformat(),
+        to_date=now_date.isoformat(),
+        elapsed_days=elapsed,
+        timezone=tz_name,
+    )
+    row_id = append_message(conn, session_id, marker)
+    return DateMarkerEvent(
+        from_date=marker.from_date,
+        to_date=marker.to_date,
+        elapsed_days=marker.elapsed_days,
+        timezone=marker.timezone,
+        row_id=row_id,
+    )
+
+
+def _date_marker_notification(msg: DateMarker) -> str:
+    """Render a DateMarker as the synthetic user turn the model sees in the
+    LLM message list. Explicit about elapsed time + the recalibration ask
+    so the model doesn't silently continue to treat prior turns' sense of
+    "today" or "yesterday" as still valid. Uses the marker's own timezone
+    (set at insertion time from the client's supplied TZ)."""
+    days = msg.elapsed_days
+    plural = "day" if days == 1 else "days"
+    return (
+        "[system notification: Time has passed since the last turn in this "
+        f"session. The current date is {msg.to_date} ({msg.timezone}). The "
+        f"previous turn was on {msg.from_date} ({days} {plural} ago). Your "
+        "prior sense of \"today\", \"yesterday\", or recent events may be "
+        "stale — recalibrate accordingly.]"
+    )
+
+
+def _rewrite_for_llm(messages: list[Message]) -> list[Message]:
+    """Apply per-kind rewrites needed before a message list goes to a provider.
+
+    - `ProjectAssignmentChanged` → synthetic UserText notification of the
+      project transition.
+    - `DateMarker` → synthetic UserText notification that time has passed
+      since the last user turn.
+
+    The original marker rows stay in history for audit + client rendering;
+    only the LLM-facing message list is rewritten."""
+    out: list[Message] = []
+    for m in messages:
+        if isinstance(m, ProjectAssignmentChanged):
+            out.append(UserText(text=_project_change_notification(m)))
+        elif isinstance(m, DateMarker):
+            out.append(UserText(text=_date_marker_notification(m)))
+        else:
+            out.append(m)
+    return out
+
+
+def _latest_compaction(history: list[Message]) -> tuple[int, CompactionSummary] | None:
+    """Return (index, msg) of the latest CompactionSummary in history, or None."""
+    for i in range(len(history) - 1, -1, -1):
+        if isinstance(history[i], CompactionSummary):
+            return i, history[i]
+    return None
+
+
+def _project_change_notification(msg: ProjectAssignmentChanged) -> str:
+    """Render a ProjectAssignmentChanged marker as the notification the LLM
+    sees in the message list. Explicit about historicity so the model doesn't
+    treat prior file references as still-in-scope."""
+
+    def _describe(name: str | None, root: str | None) -> str:
+        if name is None and root is None:
+            return "no project assignment"
+        return f"'{name or '(unnamed)'}' at {root or '(unknown path)'}"
+
+    return (
+        "[system notification: This session's project assignment changed.\n"
+        f"Previously: {_describe(msg.from_project_name, msg.from_root)}\n"
+        f"Now: {_describe(msg.to_project_name, msg.to_root)}\n"
+        "Continue helping the user. References to files under the previous "
+        "project are historical context, not the current working area. "
+        "Uploads and project-scoped operations now target the new location.]"
+    )
+
+
+def has_pending_tool_calls(history: list[Message]) -> bool:
+    """True if any ToolCall in history has no matching ToolResult — i.e. the
+    session is mid-tool-loop. Compacting across this boundary would leave the
+    LLM with a ToolResult referencing an id it can no longer see. Used to
+    guard the manual compaction endpoint (proactive/reactive triggers already
+    happen at safe moments by construction)."""
+    seen_results: set[str] = set()
+    pending: set[str] = set()
+    for m in history:
+        if isinstance(m, ToolCall):
+            pending.add(m.id)
+        elif isinstance(m, ToolResult):
+            seen_results.add(m.call_id)
+    return bool(pending - seen_results)
+
+
+def _should_compact_proactive(
+    history: list[Message], threshold: float, context_window: int | None
+) -> tuple[bool, int | None]:
+    """Decide if we should proactively compact before the next turn.
+
+    Returns (should_compact, last_input_tokens). Uses the last observed
+    TurnMetrics as the fill gauge — a slight undercount since new messages
+    have arrived since, which is fine (the threshold sits below the true
+    ceiling anyway).
+
+    Skips when:
+    - context_window is unknown (no denominator)
+    - no TurnMetrics observed yet (first turn)
+    - latest TurnMetrics predates the latest CompactionSummary (stale — we
+      compacted since observing, so we don't know the current fill)
+    - fewer than 6 messages have accumulated since the last compaction
+      (compacting a tiny history is silly)
+    """
+    if context_window is None or context_window <= 0:
+        return False, None
+    last_metrics_idx: int | None = None
+    last_metrics: TurnMetrics | None = None
+    for i in range(len(history) - 1, -1, -1):
+        if isinstance(history[i], TurnMetrics):
+            last_metrics_idx, last_metrics = i, history[i]
+            break
+    if last_metrics is None:
+        return False, None
+    latest = _latest_compaction(history)
+    if latest is not None and last_metrics_idx is not None and last_metrics_idx < latest[0]:
+        return False, last_metrics.input_tokens
+    since_start = len(history) - (latest[0] + 1) if latest is not None else len(history)
+    if since_start < 6:
+        return False, last_metrics.input_tokens
+    fraction = last_metrics.input_tokens / context_window
+    if fraction < threshold:
+        return False, last_metrics.input_tokens
+    return True, last_metrics.input_tokens
+
+
+async def compact_session(
+    *,
+    conn: sqlite3.Connection,
+    config: Config,
+    agent: AgentConfig,
+    session_id: str,
+    reason: str,
+    exclude_last: int = 0,
+    provider_factory=None,
+) -> AsyncIterator[RuntimeEvent]:
+    """Summarize prior conversation and persist a CompactionSummary row.
+
+    Yields: CompactionStartedEvent, then either CompactionCompletedEvent
+    or CompactionFailedEvent.
+
+    `exclude_last` is the number of tail messages to hold out of the summary
+    input — used by the reactive path to exclude the just-appended user
+    message (which should show up in the retry, not in the summary).
+    """
+    context_window = models.context_window_for(agent.model, agent.max_context_tokens)
+    yield CompactionStartedEvent(
+        reason=reason, context_window=context_window, model=agent.model
+    )
+
+    history = load_history(conn, session_id)
+    latest = _latest_compaction(history)
+    prior_summary = latest[1].text if latest is not None else None
+    slice_idx = latest[0] + 1 if latest is not None else 0
+
+    # Post-slice content that will be summarized. Also strip LLM-invisible kinds
+    # so the summarizer doesn't waste tokens on telemetry rows, and elide old
+    # oversized tool results exactly as a turn would — the summarizer must not
+    # overflow on the very payloads elision keeps out of the turn's view.
+    post_slice = [m for m in history[slice_idx:] if not isinstance(m, _LLM_EXCLUDED)]
+    if agent.tool_result_max_bytes:
+        post_slice = elide_tool_results(
+            post_slice,
+            keep_turns=agent.tool_result_keep_turns,
+            elide_over=agent.tool_result_elide_over,
+            max_bytes=agent.tool_result_max_bytes,
+        )
+    to_summarize: list[Message] = _rewrite_for_llm(post_slice)
+    if exclude_last > 0:
+        to_summarize = to_summarize[:-exclude_last]
+
+    if not to_summarize:
+        yield CompactionFailedEvent(
+            code="other", message="nothing to summarize", reason=reason
+        )
+        return
+
+    system = _SUMMARIZER_SYSTEM_PROMPT
+    if prior_summary:
+        system += (
+            "\n\nPrior summary of context before the excerpt below "
+            "(preserve information from it in your new summary):\n"
+            + prior_summary
+        )
+
+    # Append a synthetic user turn asking for the summary. Without this,
+    # message lists that end with an AssistantText leave the model waiting
+    # for the "next" user turn — Gemini in particular returns empty text
+    # rather than treating the system prompt's instruction as the ask.
+    to_summarize = to_summarize + [
+        UserText(
+            text="Produce the summary now, as instructed in your system prompt."
+        )
+    ]
+
+    provider_cfg = config.providers[agent.provider]
+    # Resolve lazily so monkeypatching runtime.make_provider from tests works
+    # (the default-arg pattern would capture the original function at
+    # definition time).
+    factory = provider_factory or make_provider
+    provider = factory(
+        provider_cfg.provider_type,
+        api_key=provider_cfg.api_key,
+        base_url=provider_cfg.base_url,
+        read_timeout_seconds=provider_cfg.read_timeout_seconds,
+    )
+
+    summary_text = ""
+    try:
+        async for evt in provider.stream_turn(
+            model=agent.model,
+            system=system,
+            messages=to_summarize,
+            tools=[],
+        ):
+            if isinstance(evt, TextDelta):
+                summary_text += evt.text
+            # We intentionally do not forward the summarizer's own token
+            # metrics or turn-end events — they'd be confusing telemetry
+            # attributed to a "turn" that doesn't exist from the user's
+            # perspective.
+    except Exception as exc:  # noqa: BLE001
+        code, message = classify_provider_error(exc)
+        _log_error_traceback(
+            f"[runtime] compaction failed for session {session_id} (code={code}, reason={reason}):"
+        )
+        yield CompactionFailedEvent(code=code, message=message, reason=reason)
+        return
+
+    summary_text = summary_text.strip()
+    if not summary_text:
+        yield CompactionFailedEvent(
+            code="other", message="summarizer returned empty text", reason=reason
+        )
+        return
+
+    summary_row_id = append_message(
+        conn, session_id, CompactionSummary(text=summary_text, reason=reason)
+    )
+    yield CompactionCompletedEvent(
+        summary=summary_text, reason=reason, row_id=summary_row_id
+    )
 
 
 # Exception class names (substring match, across the openai / anthropic /
@@ -612,7 +1196,7 @@ TRUNCATED_TOOL_CALL_MESSAGE = (
 # client that sends nothing gets exactly today's behavior.
 EFFORT_PRESETS: dict[str, dict[str, int]] = {
     "medium": {},
-    "high": {"max_tokens": 8192, "max_iterations": 32},
+    "high": {"max_output_tokens": 8192, "max_iterations": 32},
 }
 
 
@@ -669,18 +1253,96 @@ async def run_user_turn(
     user_text: str,
     provider_factory=None,
     max_iterations: int | None = None,
+    max_tokens: int | None = None,
+    client_timezone: str | None = None,
+    speed: str | None = None,
 ) -> AsyncIterator[RuntimeEvent]:
     """Persist the user message, then drive the model → tools → model loop.
 
+    The loop terminates when the model stops calling tools (natural end),
+    when it has made `max_iterations` provider calls (`stop_reason
+    "max_iterations"`), or when the cumulative token budget (input + output
+    summed across iterations of THIS turn — compaction is not counted)
+    exceeds `max_tokens` — whichever comes first.
+
     `max_iterations=None` (every production caller) means the agent's
     configured `max_iterations`; see `_resolve_max_iterations` for how a
-    session may raise it."""
+    session may raise it. Budget precedence: explicit `max_tokens` arg >
+    agent.max_turn_tokens > DEFAULT_TURN_TOKEN_BUDGET.
+
+    `client_timezone` is the IANA zone name the client supplied on this
+    turn's `user_message` frame (or None/invalid → UTC). Used for the
+    DateMarker comparison and the Environment stanza's "today's date"
+    line. Falls back to UTC via `_coerce_tz`.
+    """
 
     # Late-bound default: resolve the module attribute at call time so tests
     # can inject a stub via `runtime.make_provider` (the def-time default
     # captured the original function and silently ignored that patch).
     if provider_factory is None:
         provider_factory = make_provider
+
+    # Advisory per-session model/effort (mine-capstone#568): overrides come
+    # from session-create metadata; the effort preset only ever raises the
+    # configured budgets. The agent's max_context_tokens override describes
+    # its CONFIGURED model — for a session-overridden model, fall back to
+    # the table. Resolved BEFORE the compaction check so the threshold uses
+    # the context window of the model this turn will actually call.
+    model, effort_preset = _session_overrides(conn, session_id, agent)
+    max_output_tokens = max(
+        agent.max_output_tokens or 4096, effort_preset.get("max_output_tokens", 0)
+    )
+    max_iterations = _resolve_max_iterations(agent, max_iterations, effort_preset)
+    context_window = models.context_window_for(
+        model, agent.max_context_tokens if model == agent.model else None
+    )
+
+    # Resolve the effective budget once at turn start.
+    effective_budget = (
+        max_tokens
+        if max_tokens is not None
+        else (agent.max_turn_tokens if agent.max_turn_tokens is not None else DEFAULT_TURN_TOKEN_BUDGET)
+    )
+
+    # Proactive compaction: check before persisting the user message so that
+    # message ends up as the FIRST post-compaction turn — cleaner semantics
+    # than "user message, intervening compaction, then a turn."
+    compaction_used = False
+    pre_history = load_history(conn, session_id)
+    should_compact, last_input_tokens = _should_compact_proactive(
+        pre_history, agent.compaction_threshold, context_window
+    )
+    if should_compact:
+        reason = f"auto:threshold({last_input_tokens}/{context_window})"
+        if agent.compaction_enabled:
+            success = False
+            async for evt in compact_session(
+                conn=conn, config=config, agent=agent, session_id=session_id,
+                reason=reason, provider_factory=provider_factory,
+            ):
+                yield evt
+                if isinstance(evt, CompactionCompletedEvent):
+                    success = True
+            if success:
+                compaction_used = True
+        else:
+            yield CompactionSkippedEvent(
+                reason=f"disabled:{reason}",
+                input_tokens=last_input_tokens,
+                context_window=context_window,
+            )
+
+    # Date-change marker: if this is a conversational session and the
+    # calendar date (in the client's zone) differs from the previous
+    # UserText's date, insert a DateMarker before the new user turn.
+    # Model sees "[system notification: time has passed…]" via
+    # `_rewrite_for_llm`; clients see a `DateMarker` row in history + a
+    # `date_marker` wire event. See docs/sessions.md.
+    date_marker_evt = _maybe_insert_date_marker(
+        conn, session_id, client_tz=client_timezone
+    )
+    if date_marker_evt is not None:
+        yield date_marker_evt
 
     append_message(conn, session_id, UserText(text=user_text))
 
@@ -691,44 +1353,50 @@ async def run_user_turn(
         base_url=provider_cfg.base_url,
         read_timeout_seconds=provider_cfg.read_timeout_seconds,
     )
-    skills_for_session = loaded_skills(session_id)
-    # Advisory per-session model/effort (mine-capstone#568): overrides come
-    # from session-create metadata; the effort preset only ever raises the
-    # configured budgets. The agent's max_context_tokens override describes
-    # its CONFIGURED model — for a session-overridden model, fall back to
-    # the table.
-    model, effort_preset = _session_overrides(conn, session_id, agent)
-    max_output_tokens = max(agent.max_tokens or 4096, effort_preset.get("max_tokens", 0))
-    max_iterations = _resolve_max_iterations(agent, max_iterations, effort_preset)
-    context_window = models.context_window_for(
-        model, agent.max_context_tokens if model == agent.model else None
+    speed_options = resolve_speed_options(
+        agent, provider_cfg.provider_type, speed
     )
+    skills_for_session = loaded_skills(session_id)
     project = session_project(conn, session_id)
 
     last_stop_reason: str | None = None
-    # Message kinds that exist as session-history metadata but must NOT be
-    # passed to the LLM as conversation turns (system_prompt material,
-    # telemetry, recorded errors, or client-artifact records).
-    #
-    # SharedFile is excluded for a correctness reason, not just tidiness
-    # (mine-capstone#602 follow-up). `share_with_client` appends its
-    # SharedFile row from INSIDE tools.execute — i.e. between the assistant's
-    # ToolCall and the ToolResult the turn loop appends after it. The
-    # provider folders group a contiguous run of
-    # (AssistantText | ToolCall | SharedFile) into ONE assistant message, so
-    # the first SharedFile of a turn is absorbed into the tool_calls cluster
-    # harmlessly but every one after it opens a NEW assistant message that
-    # lands between the tool_calls and their results. Two shares in one turn
-    # therefore emit a `tool` message with no preceding assistant tool call,
-    # which strict providers reject outright (observed: Kimi K3 400 "tool
-    # messages need a tool/name or a preceding assistant tool call"; Gemini
-    # "The model request was rejected"). The history is durable, so once a
-    # turn does this EVERY later turn re-sends the malformed array and the
-    # session can never recover.
-    #
-    # Nothing is lost by excluding it: the tool's own ToolResult already
-    # tells the model "shared <path> with the client (<n> bytes)".
-    _llm_excluded = (SessionContext, TurnMetrics, RunError, SharedFile)
+
+    def _llm_request() -> tuple[list[Message], str]:
+        """(messages, system prompt) for the next provider call, rebuilt from
+        durable history every time so injected mid-turn input and a
+        just-written CompactionSummary are both picked up."""
+        history = load_history(conn, session_id)
+        # Slice for the LLM's message list at the latest CompactionSummary:
+        # everything before it has been summarized and folded into the system
+        # prompt below. SessionContext is timeless (persona-layer) and drawn
+        # from the FULL history, not the slice.
+        contexts = [m for m in history if isinstance(m, SessionContext)]
+        latest = _latest_compaction(history)
+        compaction_text: str | None = None
+        if latest is not None:
+            compaction_text = latest[1].text
+            slice_history = history[latest[0] + 1:]
+        else:
+            slice_history = history
+        messages = [m for m in slice_history if not isinstance(m, _LLM_EXCLUDED)]
+        # Elide BEFORE the DateMarker/project rewrite: elision counts user
+        # turns, and the rewrite's synthetic UserTexts must not count as turn
+        # boundaries.
+        if agent.tool_result_max_bytes:
+            messages = elide_tool_results(
+                messages,
+                keep_turns=agent.tool_result_keep_turns,
+                elide_over=agent.tool_result_elide_over,
+                max_bytes=agent.tool_result_max_bytes,
+            )
+        messages = _rewrite_for_llm(messages)
+        system = system_prompt(
+            agent, contexts, project=project, compaction_summary=compaction_text,
+            client_timezone=client_timezone,
+        )
+        return messages, system
+
+    tokens_used = 0  # cumulative input+output across THIS turn's iterations
     for iteration in range(max_iterations):
         # Provider calls this turn has started, for the terminal frame
         # (`done.iterations`); the registry lets the stop path report it too.
@@ -741,24 +1409,15 @@ async def run_user_turn(
             # provider call follows; leftovers at turn end are reported as
             # `done.undelivered` by run_and_publish, never silently dropped.
             for queued in _drain_inbox(session_id):
-                append_message(
+                injected_id = append_message(
                     conn, session_id, UserText(text=queued["text"], mid_turn=True)
                 )
                 yield UserMessageInjected(
                     text=queued["text"],
                     client_message_id=queued["client_message_id"],
+                    row_id=injected_id,
                 )
-        history = load_history(conn, session_id)
-        contexts = [m for m in history if isinstance(m, SessionContext)]
-        turn_messages = [m for m in history if not isinstance(m, _llm_excluded)]
-        if agent.tool_result_max_bytes:
-            turn_messages = elide_tool_results(
-                turn_messages,
-                keep_turns=agent.tool_result_keep_turns,
-                elide_over=agent.tool_result_elide_over,
-                max_bytes=agent.tool_result_max_bytes,
-            )
-        system = system_prompt(agent, contexts, project=project)
+        turn_messages, system = _llm_request()
         active = tools.active_schemas(agent, skills_for_session)
         pending_tool_calls: list[ToolCallEvent] = []
         turn_text = ""
@@ -773,8 +1432,12 @@ async def run_user_turn(
                     system=system,
                     messages=turn_messages,
                     tools=active,
+                    # Per-response output cap the provider gets on THIS call
+                    # (SDK-level `max_tokens` kwarg). Distinct from `max_tokens`
+                    # on run_user_turn (whole-turn token budget).
                     max_tokens=max_output_tokens,
                     prompt_caching=agent.prompt_caching,
+                    speed_options=speed_options,
                 ):
                     emitted_any = True
                     if isinstance(evt, TextDelta):
@@ -783,10 +1446,15 @@ async def run_user_turn(
                     elif isinstance(evt, ThinkingDelta):
                         yield evt
                     elif isinstance(evt, ToolCallEvent):
+                        # Live tool_call events go out without row_id: the row
+                        # is persisted at TurnEnd (below), preserving the DB
+                        # ordering (AssistantText before ToolCall in `seq`)
+                        # provider adapters rely on. Clients dedupe against the
+                        # persisted-row events (assistant_message, tool_result).
                         pending_tool_calls.append(evt)
                         yield evt
                     elif isinstance(evt, TurnUsageEvent):
-                        append_message(
+                        metrics_id = append_message(
                             conn,
                             session_id,
                             TurnMetrics(
@@ -795,10 +1463,14 @@ async def run_user_turn(
                                 model=evt.model or model,
                                 cached_input_tokens=evt.cached_input_tokens,
                                 cache_write_tokens=evt.cache_write_tokens,
+                                ttft_ms=evt.ttft_ms,
+                                duration_ms=evt.duration_ms,
                             ),
                         )
-                        # Re-emit with the agent's known context_window so the
-                        # client can show a percentage.
+                        tokens_used += evt.input_tokens + evt.output_tokens
+                        # Re-emit with the known context_window so the client
+                        # can show a percentage. row_id lets clients advance
+                        # their durable cursor from the live stream.
                         yield TurnUsageEvent(
                             input_tokens=evt.input_tokens,
                             output_tokens=evt.output_tokens,
@@ -806,11 +1478,17 @@ async def run_user_turn(
                             context_window=context_window,
                             cached_input_tokens=evt.cached_input_tokens,
                             cache_write_tokens=evt.cache_write_tokens,
+                            row_id=metrics_id,
+                            ttft_ms=evt.ttft_ms,
+                            duration_ms=evt.duration_ms,
                         )
                     elif isinstance(evt, AssistantTurnEnd):
                         last_stop_reason = evt.stop_reason
+                        text_id: int | None = None
                         if turn_text:
-                            append_message(conn, session_id, AssistantText(text=turn_text))
+                            text_id = append_message(
+                                conn, session_id, AssistantText(text=turn_text)
+                            )
                             text_saved = True
                         for tc in pending_tool_calls:
                             append_message(
@@ -823,7 +1501,11 @@ async def run_user_turn(
                                     thought_signature=tc.thought_signature,
                                 ),
                             )
-                        yield AssistantTurnEnd(text=turn_text, stop_reason=evt.stop_reason)
+                        yield AssistantTurnEnd(
+                            text=turn_text,
+                            stop_reason=evt.stop_reason,
+                            row_id=text_id,
+                        )
                 break
             except Exception as exc:  # noqa: BLE001
                 code, message = classify_provider_error(exc)
@@ -842,6 +1524,48 @@ async def run_user_turn(
                     await asyncio.sleep(RATE_LIMIT_BACKOFF_SECONDS[attempt])
                     attempt += 1
                     continue
+                if (
+                    code == "context_too_long"
+                    and not compaction_used
+                    and agent.compaction_enabled
+                    and iteration == 0
+                    and not emitted_any
+                ):
+                    # Reactive compaction: only at turn start, where the last
+                    # row is this turn's own UserText. Mid-tool-loop
+                    # compaction would cut across an unmatched
+                    # ToolCall/ToolResult boundary, and a mid-turn injected
+                    # message is not the turn's opening row.
+                    rows = load_history(conn, session_id)
+                    last = rows[-1] if rows else None
+                    if isinstance(last, UserText) and not last.mid_turn:
+                        # Rewind the user message so the CompactionSummary
+                        # lands BEFORE it (the retry's slice must still see
+                        # it), then re-append it as the first post-summary
+                        # turn — whether or not compaction succeeded, so the
+                        # session stays consistent for the RunError below.
+                        conn.execute(
+                            "DELETE FROM messages WHERE session_id = ? AND seq = "
+                            "(SELECT MAX(seq) FROM messages WHERE session_id = ?)",
+                            (session_id, session_id),
+                        )
+                        compaction_used = True
+                        success = False
+                        async for c_evt in compact_session(
+                            conn=conn, config=config, agent=agent,
+                            session_id=session_id,
+                            reason="reactive:context_too_long",
+                            provider_factory=provider_factory,
+                        ):
+                            yield c_evt
+                            if isinstance(c_evt, CompactionCompletedEvent):
+                                success = True
+                        append_message(conn, session_id, UserText(text=last.text))
+                        if success:
+                            # Retry this same iteration with the compacted
+                            # history.
+                            turn_messages, system = _llm_request()
+                            continue
                 if turn_text and not text_saved:
                     # Mid-stream failure: the client already rendered this
                     # text delta by delta. Persist it BEFORE the error row so
@@ -850,8 +1574,13 @@ async def run_user_turn(
                     # calls from the broken stream are NOT kept — a ToolCall
                     # without its ToolResult would poison the history.
                     append_message(conn, session_id, AssistantText(text=turn_text))
-                append_message(conn, session_id, RunError(code=code, message=message))
-                yield RunErrorEvent(code=code, message=message)
+                _log_error_traceback(
+                    f"[runtime] turn error in session {session_id} (code={code}):"
+                )
+                err_id = append_message(
+                    conn, session_id, RunError(code=code, message=message)
+                )
+                yield RunErrorEvent(code=code, message=message, row_id=err_id)
                 yield RunEnd(
                     stop_reason=f"error:{code}",
                     iterations=iteration + 1,
@@ -883,6 +1612,10 @@ async def run_user_turn(
             metadata=session_metadata(conn, session_id),
         )
         for tc in pending_tool_calls:
+            # Clear any stale attachments before dispatch; the tool may append
+            # fresh entries via `current_context().pending_attachments` (see
+            # the view_media built-in). We drain after execute returns.
+            ctx.pending_attachments = []
             if tc.truncated:
                 # The output limit cut the argument JSON (mine-capstone#1413).
                 # Running the tool with `{}` fails confusingly and the model
@@ -891,20 +1624,44 @@ async def run_user_turn(
                 output, is_error = TRUNCATED_TOOL_CALL_MESSAGE, True
             else:
                 output, is_error = await tools.execute(tc.name, tc.input, ctx=ctx)
-            images = None
-            if not is_error:
-                # In-band image attachments (map.satellite) become first-class
-                # blocks on the result; the SSE event carries the text only.
-                output, images = split_tool_images(output)
-            append_message(
+            attachments = list(ctx.pending_attachments or [])
+            ctx.pending_attachments = []
+            result_id = append_message(
                 conn,
                 session_id,
                 ToolResult(
-                    call_id=tc.id, output=output, is_error=is_error, name=tc.name,
-                    images=images,
+                    call_id=tc.id, output=output, is_error=is_error,
+                    name=tc.name, attachments=attachments,
                 ),
             )
-            yield ToolResultEvent(call_id=tc.id, output=output, is_error=is_error)
+            yield ToolResultEvent(
+                call_id=tc.id, output=output, is_error=is_error, row_id=result_id
+            )
+
+        # Budget check between iterations. At least one iteration always runs
+        # (the check happens AFTER the first iteration's TurnMetrics lands);
+        # runaway loops are cut off at the boundary between iterations. Runs
+        # alongside the max_iterations ceiling — whichever trips first.
+        if tokens_used >= effective_budget:
+            message = (
+                f"turn used {tokens_used} cumulative input+output tokens; "
+                f"budget was {effective_budget}"
+            )
+            budget_err_id = append_message(
+                conn, session_id,
+                RunError(code="token_budget_exceeded", message=message),
+            )
+            yield RunErrorEvent(
+                code="token_budget_exceeded",
+                message=message,
+                row_id=budget_err_id,
+            )
+            yield RunEnd(
+                stop_reason="error:token_budget_exceeded",
+                iterations=iteration + 1,
+                max_iterations=max_iterations,
+            )
+            return
 
     yield RunEnd(
         stop_reason="max_iterations",
@@ -1000,6 +1757,13 @@ def event_to_wire(evt: RuntimeEvent | Message) -> dict:
 
     Lives in runtime.py rather than server.py so both the WebSocket handler
     and the scheduler can use it without circular imports.
+
+    Events corresponding to a persisted `messages` row carry `event_id`
+    (matching `messages.id`) so downstream clients can maintain a durable
+    cursor across the live WS and REST catch-up paths. Ephemeral events
+    (TextDelta, ThinkingDelta, RunEnd, lifecycle-only compaction frames,
+    the outer-catch error path) omit `event_id` — the client contract is
+    "no event_id → don't advance cursor."
     """
 
     if isinstance(evt, TextDelta):
@@ -1007,22 +1771,32 @@ def event_to_wire(evt: RuntimeEvent | Message) -> dict:
     if isinstance(evt, ThinkingDelta):
         return {"type": "thinking", "delta": evt.text}
     if isinstance(evt, AssistantTurnEnd):
-        return {"type": "assistant_message", "text": evt.text}
+        out = {"type": "assistant_message", "text": evt.text}
+        if evt.row_id is not None:
+            out["event_id"] = evt.row_id
+        return out
     if isinstance(evt, ToolCallEvent):
+        # Live tool_call frames are persisted at TurnEnd, so no event_id at
+        # the point they go out. Clients dedupe on the tool-call correlation
+        # id (`id`, matching the eventual tool_result frame's `id`), or fall
+        # back to catch-up for the durable identity.
         wire = {"type": "tool_call", "id": evt.id, "name": evt.name, "input": evt.input}
         if evt.truncated:
             # Additive: only present on a call the loop refused to execute.
             wire["truncated"] = True
         return wire
     if isinstance(evt, ToolResultEvent):
-        return {
+        out = {
             "type": "tool_result",
             "id": evt.call_id,
             "output": evt.output,
             "error": evt.is_error,
         }
+        if evt.row_id is not None:
+            out["event_id"] = evt.row_id
+        return out
     if isinstance(evt, TurnUsageEvent):
-        return {
+        out = {
             "type": "turn_usage",
             "input_tokens": evt.input_tokens,
             "output_tokens": evt.output_tokens,
@@ -1031,8 +1805,60 @@ def event_to_wire(evt: RuntimeEvent | Message) -> dict:
             "cached_input_tokens": evt.cached_input_tokens,
             "cache_write_tokens": evt.cache_write_tokens,
         }
+        if evt.row_id is not None:
+            out["event_id"] = evt.row_id
+        if evt.ttft_ms is not None:
+            out["ttft_ms"] = evt.ttft_ms
+        if evt.duration_ms is not None:
+            out["duration_ms"] = evt.duration_ms
+        return out
     if isinstance(evt, RunErrorEvent):
-        return {"type": "error", "code": evt.code, "message": evt.message}
+        out = {"type": "error", "code": evt.code, "message": evt.message}
+        if evt.row_id is not None:
+            out["event_id"] = evt.row_id
+        return out
+    if isinstance(evt, CompactionStartedEvent):
+        return {
+            "type": "compaction_started",
+            "reason": evt.reason,
+            "input_tokens": evt.input_tokens,
+            "context_window": evt.context_window,
+            "model": evt.model,
+        }
+    if isinstance(evt, CompactionCompletedEvent):
+        out = {
+            "type": "compaction_completed",
+            "summary": evt.summary,
+            "reason": evt.reason,
+        }
+        if evt.row_id is not None:
+            out["event_id"] = evt.row_id
+        return out
+    if isinstance(evt, CompactionFailedEvent):
+        return {
+            "type": "compaction_failed",
+            "code": evt.code,
+            "message": evt.message,
+            "reason": evt.reason,
+        }
+    if isinstance(evt, CompactionSkippedEvent):
+        return {
+            "type": "compaction_skipped",
+            "reason": evt.reason,
+            "input_tokens": evt.input_tokens,
+            "context_window": evt.context_window,
+        }
+    if isinstance(evt, DateMarkerEvent):
+        out = {
+            "type": "date_marker",
+            "from_date": evt.from_date,
+            "to_date": evt.to_date,
+            "elapsed_days": evt.elapsed_days,
+            "timezone": evt.timezone,
+        }
+        if evt.row_id is not None:
+            out["event_id"] = evt.row_id
+        return out
     if isinstance(evt, RunEnd):
         wire: dict = {"type": "done", "stop_reason": evt.stop_reason}
         # Additive (mine-capstone#1423): present whenever the loop knows them.
@@ -1042,11 +1868,14 @@ def event_to_wire(evt: RuntimeEvent | Message) -> dict:
             wire["max_iterations"] = evt.max_iterations
         return wire
     if isinstance(evt, UserMessageInjected):
-        return {
+        out = {
             "type": "user_message_injected",
             "client_message_id": evt.client_message_id,
             "text": evt.text,
         }
+        if evt.row_id is not None:
+            out["event_id"] = evt.row_id
+        return out
     if is_dataclass(evt):
         return {"type": type(evt).__name__, **asdict(evt)}
     return {"type": "unknown"}
@@ -1059,6 +1888,9 @@ async def run_and_publish(
     agent: AgentConfig,
     session_id: str,
     user_text: str,
+    max_tokens: int | None = None,
+    client_timezone: str | None = None,
+    speed: str | None = None,
 ) -> None:
     """Drive a user turn and publish each event to the broker.
 
@@ -1066,6 +1898,13 @@ async def run_and_publish(
     (per-session or global) can route. Use this from any code path that wants
     a turn's events visible to connected clients — the unified WS handler,
     the scheduler, etc.
+
+    `max_tokens` overrides the per-turn token budget for this call. When None
+    (the default), the resolution falls back to agent.max_turn_tokens, then
+    DEFAULT_TURN_TOKEN_BUDGET.
+
+    `client_timezone` is the IANA zone the client supplied on the
+    `user_message` frame (or None → UTC fallback). See `run_user_turn`.
     """
 
     task = asyncio.current_task()
@@ -1078,6 +1917,9 @@ async def run_and_publish(
             agent=agent,
             session_id=session_id,
             user_text=user_text,
+            max_tokens=max_tokens,
+            client_timezone=client_timezone,
+            speed=speed,
         ):
             wire = event_to_wire(evt)
             wire["session_id"] = session_id
@@ -1110,14 +1952,32 @@ async def run_and_publish(
         raise
     except Exception as e:  # noqa: BLE001
         # run_user_turn catches provider exceptions itself; this is for anything
-        # that escapes (programming errors, broker failures, etc.).
+        # that escapes (programming errors, broker failures, etc.). We persist
+        # this as a RunError too — same shape as the in-turn error path — so
+        # the error carries a durable event_id and shows up in /history and
+        # catch-up. Closes the "no event_id → cursor stalls" gap for the
+        # rare-but-real class of unhandled escapes.
+        _log_error_traceback(
+            f"[runtime] unhandled error in run_and_publish for session {session_id}:"
+        )
+        wire_msg = _format_provider_error_message(e, type(e).__name__, str(e))
+        try:
+            err_id = append_message(
+                conn, session_id, RunError(code="other", message=wire_msg)
+            )
+        except Exception:  # noqa: BLE001
+            # Best-effort: if even the DB write fails, publish without an id
+            # rather than dropping the error frame entirely.
+            err_id = None
         frame = {
             "type": "error",
             "session_id": session_id,
             "agent_name": agent.name,
             "code": "other",
-            "message": f"{type(e).__name__}: {e}",
+            "message": wire_msg,
         }
+        if err_id is not None:
+            frame["event_id"] = err_id
         undelivered = _close_turn(session_id, task)
         if undelivered:
             frame["undelivered"] = undelivered

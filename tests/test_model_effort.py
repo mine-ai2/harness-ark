@@ -22,7 +22,7 @@ def make_config(tmp_path, agent_max_tokens=None):
         provider="a",
         model="claude-sonnet-4-6",
         workspace=ws,
-        max_tokens=agent_max_tokens,
+        max_output_tokens=agent_max_tokens,
     )
     return Config(
         server=ServerConfig(host="127.0.0.1", port=7777, auth_secret="x"),
@@ -39,7 +39,7 @@ class _CaptureProvider:
     def __init__(self):
         self.calls = []
 
-    async def stream_turn(self, *, model, system, messages, tools, max_tokens=4096, prompt_caching=False):
+    async def stream_turn(self, *, model, system, messages, tools, max_tokens=4096, prompt_caching=False, speed_options=None):
         self.calls.append({"model": model, "max_tokens": max_tokens})
         yield TurnUsageEvent(input_tokens=10, output_tokens=5, model=None)
         yield AssistantTurnEnd(text="ok", stop_reason="end_turn")
@@ -151,5 +151,5 @@ def test_effort_preset_vocabulary_pinned():
     """The accepted contract: medium = baseline, high = deeper budgets."""
     assert set(runtime.EFFORT_PRESETS) == {"medium", "high"}
     assert runtime.EFFORT_PRESETS["medium"] == {}
-    assert runtime.EFFORT_PRESETS["high"]["max_tokens"] == 8192
+    assert runtime.EFFORT_PRESETS["high"]["max_output_tokens"] == 8192
     assert runtime.EFFORT_PRESETS["high"]["max_iterations"] == 32

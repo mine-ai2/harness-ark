@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from ark import config, db, runtime
+from ark import config, db, runtime, server
 from ark.config import AgentConfig, Config, ProviderConfig, ServerConfig
 from ark.server import create_app
 from ark.types import AssistantTurnEnd, RunEnd, TextDelta, ToolCallEvent
@@ -159,6 +159,13 @@ def test_talos_template_sets_32_under_a_64_ceiling(ark_home):
     (ark_home / "config.json").write_text(rendered)
     talos = config.load().agents["talos"]
     assert (talos.max_iterations, talos.max_iterations_ceiling) == (32, 64)
+    # Renamed upstream (druths/ark#8): a stale `max_tokens` key would fail
+    # config load; a missing one would silently drop Talos to 4096.
+    assert talos.max_output_tokens == 8192
+    # Token budget backstop (upstream 0ffe00d) sits well above what the
+    # 64-step ceiling can spend at a typical context — input_tokens counts
+    # cache reads, so the 500k default would end Talos turns around step 10.
+    assert talos.max_turn_tokens == 8_000_000
 
 
 # --- the loop ---------------------------------------------------------------
@@ -342,7 +349,9 @@ def test_health_advertises_max_iterations_override(ark_home, tmp_path):
     client = TestClient(create_app(make_config(ws_dir)))
     assert client.get("/health").json() == {
         "ok": True,
-        "features": ["mid_turn_input", "max_iterations_override"],
+        "features": [
+            "mid_turn_input", "max_iterations_override", "view_media", "compaction",
+        ],
     }
 
 
@@ -353,7 +362,7 @@ def test_smoke_script_accepts_the_health_body():
     script = (REPO / "deploy" / "scripts" / "smoke.sh").read_text()
     m = re.search(r"python3 - \"\$body\" <<'PY'.*?\n(.*?)\nPY\n", script, re.S)
     assert m, "smoke.sh /health check moved — update this test"
-    body = json.dumps({"ok": True, "features": ["mid_turn_input", "max_iterations_override"]})
+    body = json.dumps({"ok": True, "features": list(server.HEALTH_FEATURES)})
     import subprocess, sys
 
     proc = subprocess.run(

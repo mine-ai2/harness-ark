@@ -55,9 +55,11 @@ the harness API.
 Files the user uploads land in `uploads/` under your working directory —
 `list_uploads()` shows them, newest first. Before you answer from a file,
 read its bytes: `read_file` for text, CSV and JSON; `run_command` with
-`openpyxl` (xlsx) or `pypdf` (pdf) to extract tables and text. If you cannot
-read a file, say so and ask for another format — never guess its contents
-from its name.
+`openpyxl` (xlsx) or `pypdf` (pdf) to extract tables and text. For an image
+(png, jpg, webp, gif), call `view_media("uploads/<name>")` before you answer
+about it — that is how you actually see the picture. If you cannot read a
+file, say so and ask for another format — never guess its contents from its
+name.
 
 ## Producing documents
 

@@ -77,3 +77,48 @@ def test_messages_cascade_on_session_delete(ark_home):
     conn.execute("DELETE FROM sessions WHERE id = ?", ("s1",))
     remaining = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
     assert remaining == 0
+
+
+def _build_at(conn, version: int, extra_sql: str = "") -> None:
+    """Apply upstream migrations up to `version`, then `extra_sql`."""
+    for target, sql in db.MIGRATIONS:
+        if target > version:
+            break
+        conn.executescript(sql)
+    if extra_sql:
+        conn.executescript(extra_sql)
+    conn.execute(f"PRAGMA user_version = {version}")
+
+
+def test_fork_v5_database_is_repaired_to_upstream_numbering(tmp_path):
+    """Deployed harnesses (pre-sync fork) are at user_version 5 where 5 was
+    `sessions.metadata_json`. Upstream's 5/6 are cron columns and 7 is
+    metadata_json — without the repair, migrate() skips crons.project_id and
+    then dies on "duplicate column" at every start."""
+    conn = db.connect(tmp_path / "fork.db")
+    _build_at(conn, 4, "ALTER TABLE sessions ADD COLUMN metadata_json TEXT;")
+    conn.execute(
+        "INSERT INTO sessions (id, agent_name, kind, created_at, metadata_json) "
+        "VALUES ('s1', 'talos', 'conversational', 1, '{\"k\": 1}')"
+    )
+    conn.execute(
+        "INSERT INTO crons (agent_name, id, expr, prompt) VALUES ('talos', 'c1', '* * * * *', 'p')"
+    )
+    conn.execute("PRAGMA user_version = 5")
+
+    assert db.migrate(conn) == db.MIGRATIONS[-1][0] == 7
+    cron_cols = {r[1] for r in conn.execute("PRAGMA table_info(crons)")}
+    assert {"project_id", "max_tokens"} <= cron_cols
+    # Data survives; the new columns are NULL for existing rows.
+    assert conn.execute("SELECT metadata_json FROM sessions").fetchone()[0] == '{"k": 1}'
+    assert tuple(conn.execute("SELECT project_id, max_tokens FROM crons").fetchone()) == (None, None)
+    # And it stays put on the next start.
+    assert db.migrate(conn) == 7
+
+
+def test_upstream_v5_database_takes_the_normal_path(tmp_path):
+    conn = db.connect(tmp_path / "upstream.db")
+    _build_at(conn, 5)
+    assert db.migrate(conn) == 7
+    assert "metadata_json" in {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}
+    assert "max_tokens" in {r[1] for r in conn.execute("PRAGMA table_info(crons)")}

@@ -108,11 +108,18 @@ async def test_queued_message_is_injected_between_tool_iterations(
 
     types = [e["type"] for e in events]
     injected = [e for e in events if e["type"] == "user_message_injected"]
+    # event_id = the persisted mid-turn UserText row, for durable cursors.
+    (row_id,) = conn.execute(
+        "SELECT id FROM messages WHERE session_id = ? AND role = 'user' "
+        "AND content_json LIKE '%also check last month%'",
+        (sid,),
+    ).fetchone()
     assert injected == [
         {
             "type": "user_message_injected",
             "client_message_id": "c-1",
             "text": "also check last month",
+            "event_id": row_id,
             "session_id": sid,
             "agent_name": "scribe",
         }

@@ -109,12 +109,34 @@ publishes a WebSocket event to every client connected to that session:
   "type": "file_available",
   "path": "chart.png",
   "description": "Q4 summary",
-  "size": 84211
+  "size": 84211,
+  "root": "workspace"
 }
 ```
 
-`path` is workspace-relative — fetch via the download endpoint above. The
-event is emitted *after* the corresponding `SharedFile` message has been
+`path` is relative to `root`. For `root: "workspace"` (the default),
+fetch via `GET /agents/{name}/files/<path>` as above. For
+`root: "project"` the frame also carries `project_id`, and clients
+fetch via `GET /projects/{project_id}/files/<path>`. **Clients must
+branch on `root` when building the download URL** — using the
+workspace URL for a project file 404s (the file isn't in the
+agent's workspace); using the project URL for a workspace file
+also fails for the same reason. The built-in CLI
+([ark/cli.py:_download_shared](../ark/cli.py)) is the reference
+implementation.
+
+```json
+{
+  "type": "file_available",
+  "path": "Q3-report.pdf",
+  "description": "quarterly",
+  "size": 262144,
+  "root": "project",
+  "project_id": "abc-123"
+}
+```
+
+The event is emitted *after* the corresponding `SharedFile` message has been
 persisted to history, so clients that connect later still see it via
 `GET /history`.
 
@@ -125,7 +147,7 @@ The agent has two built-in tools for file transfer:
 | Tool | Purpose |
 |---|---|
 | `list_uploads()` | List files in the agent's `uploads/` directory, newest first. Convenience around `list_files("uploads")` that the agent gets up-front in the manifest. |
-| `share_with_client(path, description="")` | Make a workspace file downloadable by the client. Persists a `SharedFile` message and publishes `file_available`. Validates the path is inside the workspace (`..`/absolute paths/symlinks rejected). |
+| `share_with_client(path, description="")` | Make a file downloadable by the client. Accepts (a) a workspace-relative path, or (b) an absolute path pointing into either the agent's workspace OR the current session's bound project root. The file is not copied — it stays where it is and the client fetches it directly. Persists a `SharedFile` message (with `root: "workspace"` or `root: "project"`) and publishes `file_available` with the matching `root`/`project_id`. Paths outside both locations are rejected. |
 
 The system prompt automatically tells the agent about these tools and where
 attachments live ([ark/runtime.py:system_prompt](../ark/runtime.py)). Agents
@@ -161,7 +183,15 @@ Two new message kinds appear in `GET /agents/{name}/sessions/{sid}/history`:
 
 { "kind": "SharedFile",
   "data": { "path": "chart.png", "description": "Q4 summary", "size": 84211 } }
+
+{ "kind": "SharedFile",
+  "data": { "path": "Q3-report.pdf", "description": "quarterly",
+            "size": 262144, "root": "project", "project_id": "abc-123" } }
 ```
+
+`root` and `project_id` are omitted from the on-disk row for the
+workspace-default case (keeping legacy rows tiny); loaders fill the
+defaults (`root: "workspace"`, `project_id: null`) automatically.
 
 When constructing the next LLM prompt, both providers fold these into text
 markers in the natural place (user-side text for uploads, assistant-side
@@ -171,12 +201,12 @@ text for shared files), so the model sees a complete and coherent transcript.
 
 - **Chunked / resumable uploads.** One shot, max 25 MB.
 - **Sending file *contents* to the model.** The model is told a file exists
-  and where; it must call `read_file` to look at the bytes. Native
-  multimodal upload (vision, PDF) is a separate, larger piece. The one
-  exception is TOOL imagery: a skill can attach images to its own result via
-  the in-band `__ark_images__` key (`runtime.split_tool_images`) and the
-  Anthropic provider renders them as image content blocks — how
-  `mineai_call_tool` shows the model `map.satellite` pictures.
+  and where; it must call `read_file` to look at the bytes — or, for images,
+  `view_media`, which attaches the picture to its tool result so the model
+  sees it (see [sessions.md § Multi-modal](sessions.md)). A skill can do the
+  same by appending `{"type": "image", "path", "mime"}` to
+  `current_context().pending_attachments` — how `mineai_call_tool` shows the
+  model `map.satellite` pictures. PDF/audio/video are a later phase.
 - **Per-file permissions.** Anything in the workspace is downloadable by any
   client with the bearer token. The token is the only credential.
 - **Server-initiated push.** Files only become visible to clients when the

@@ -94,7 +94,8 @@ def create_app(config: Config) -> FastAPI:
             "SELECT heartbeat_seconds FROM agent_state WHERE agent_name = ?", (name,)
         ).fetchone()
         crons = conn.execute(
-            "SELECT id, expr, prompt FROM crons WHERE agent_name = ? AND enabled = 1",
+            "SELECT id, expr, prompt, project_id, max_tokens "
+            "FROM crons WHERE agent_name = ? AND enabled = 1",
             (name,),
         ).fetchall()
         mcp_manager = mcp.get_manager()
@@ -120,6 +121,9 @@ def create_app(config: Config) -> FastAPI:
             "mcp_servers": mcp_status,
             "heartbeat_seconds": heartbeat["heartbeat_seconds"] if heartbeat else None,
             "crons": [dict(r) for r in crons],
+            "speed_hints": runtime.effective_speed_hints(
+                agent, provider_cfg.provider_type
+            ),
         }
 
     @app.put("/agents/{name}/heartbeat")
@@ -219,10 +223,21 @@ def create_app(config: Config) -> FastAPI:
         if name not in config.agents:
             raise HTTPException(404, "unknown agent")
         rows = conn.execute(
-            "SELECT id, expr, prompt, enabled FROM crons WHERE agent_name = ? ORDER BY id",
+            "SELECT id, expr, prompt, enabled, project_id, max_tokens "
+            "FROM crons WHERE agent_name = ? ORDER BY id",
             (name,),
         ).fetchall()
-        return [dict(r) for r in rows]
+        out: list[dict] = []
+        for r in rows:
+            d = dict(r)
+            d["project_name"] = None
+            if d["project_id"]:
+                p = projects.get(conn, d["project_id"])
+                # Show name even for soft-deleted so the operator can see WHAT
+                # was bound and understand why fires are running project-less.
+                d["project_name"] = p.name if p is not None else None
+            out.append(d)
+        return out
 
     @app.put("/agents/{name}/crons/{cron_id}")
     def upsert_cron(name: str, cron_id: str, body: dict):
@@ -238,11 +253,47 @@ def create_app(config: Config) -> FastAPI:
             croniter(expr)
         except Exception as e:  # noqa: BLE001
             raise HTTPException(400, f"invalid cron expression: {e}")
-        conn.execute(
-            "INSERT INTO crons(agent_name, id, expr, prompt, enabled) VALUES (?,?,?,?,1) "
-            "ON CONFLICT(agent_name, id) DO UPDATE SET expr=excluded.expr, prompt=excluded.prompt, enabled=1",
-            (name, cron_id, expr, prompt),
+        # `project_id` is optional. When present it must be a string uuid of
+        # an existing, non-soft-deleted project; explicit null detaches.
+        # Omitted → keep whatever was there on update, or null on insert.
+        project_id_present = "project_id" in body
+        project_id = body.get("project_id")
+        if project_id_present and project_id is not None:
+            if not isinstance(project_id, str):
+                raise HTTPException(400, "'project_id' must be a string or null")
+            p = projects.get(conn, project_id)
+            if p is None or p.deleted_at is not None:
+                raise HTTPException(404, "unknown project")
+
+        # `max_tokens` is optional; same shape as project_id. Present + null
+        # explicitly reverts to "use agent/global default"; omitted preserves.
+        max_tokens_present = "max_tokens" in body
+        max_tokens = body.get("max_tokens")
+        if max_tokens_present and max_tokens is not None:
+            if not isinstance(max_tokens, int) or max_tokens <= 0:
+                raise HTTPException(
+                    400, "'max_tokens' must be a positive integer or null"
+                )
+
+        # Build the SET clause dynamically so unspecified fields are preserved
+        # on upsert. Base fields (expr, prompt, enabled) always update.
+        set_clauses = ["expr=excluded.expr", "prompt=excluded.prompt", "enabled=1"]
+        insert_cols = ["agent_name", "id", "expr", "prompt", "enabled"]
+        insert_vals: list = [name, cron_id, expr, prompt, 1]
+        if project_id_present:
+            set_clauses.append("project_id=excluded.project_id")
+            insert_cols.append("project_id")
+            insert_vals.append(project_id)
+        if max_tokens_present:
+            set_clauses.append("max_tokens=excluded.max_tokens")
+            insert_cols.append("max_tokens")
+            insert_vals.append(max_tokens)
+        placeholders = ",".join(["?"] * len(insert_vals))
+        sql = (
+            f"INSERT INTO crons({','.join(insert_cols)}) VALUES ({placeholders}) "
+            f"ON CONFLICT(agent_name, id) DO UPDATE SET {', '.join(set_clauses)}"
         )
+        conn.execute(sql, insert_vals)
         return {"ok": True}
 
     @app.delete("/agents/{name}/crons/{cron_id}")
@@ -317,6 +368,164 @@ def create_app(config: Config) -> FastAPI:
             raise HTTPException(404, "unknown session")
         runtime.delete_session(conn, sid)
         return {"ok": True}
+
+    @app.patch("/agents/{name}/sessions/{sid}/project")
+    async def set_session_project_endpoint(name: str, sid: str, request: Request):
+        """Reassign or detach a session's project binding.
+
+        Body: `{"project_id": "<uuid>" | null}`
+        - non-null → reassign to that project (or no-op if already there)
+        - null → detach
+
+        Persists a ProjectAssignmentChanged marker in history (the LLM sees a
+        synthetic notification of the transition on the next turn); publishes
+        a `session_project_changed` event so file-browser UIs can refresh.
+
+        Guards: 404 unknown agent/session/project (or soft-deleted target);
+        409 if the session has pending tool calls. Idempotent no-op returns
+        200 with `{"ok": true, "changed": false}`.
+        """
+        if name not in config.agents:
+            raise HTTPException(404, "unknown agent")
+        if not runtime.session_exists(conn, sid, name):
+            raise HTTPException(404, "unknown session")
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            raise HTTPException(400, "expected JSON body")
+        if not isinstance(body, dict) or "project_id" not in body:
+            raise HTTPException(400, "body must be an object with a 'project_id' field")
+        new_project_id = body["project_id"]
+        if new_project_id is not None and not isinstance(new_project_id, str):
+            raise HTTPException(400, "'project_id' must be a string or null")
+        if new_project_id is not None:
+            target = projects.get(conn, new_project_id)
+            if target is None or target.deleted_at is not None:
+                raise HTTPException(404, "unknown project")
+        if runtime.has_pending_tool_calls(runtime.load_history(conn, sid)):
+            raise HTTPException(
+                409, "session has unmatched tool calls — wait for the turn to complete"
+            )
+
+        result = runtime.set_session_project(conn, sid, new_project_id)
+        if result is None:
+            return {"ok": True, "changed": False}
+        from_p, to_p, marker_id = result
+
+        def _proj_dict(p):
+            if p is None:
+                return None
+            return {"id": p.id, "name": p.name, "root": p.root}
+
+        broker.publish(
+            sid,
+            {
+                "type": "session_project_changed",
+                "session_id": sid,
+                "agent_name": name,
+                "from_project_id": from_p.id if from_p else None,
+                "from_project_name": from_p.name if from_p else None,
+                "to_project_id": to_p.id if to_p else None,
+                "to_project_name": to_p.name if to_p else None,
+                "changed_at": runtime.now_ms(),
+                "event_id": marker_id,
+            },
+        )
+        return {
+            "ok": True,
+            "changed": True,
+            "from": _proj_dict(from_p),
+            "to": _proj_dict(to_p),
+        }
+
+    @app.post("/agents/{name}/sessions/{sid}/compact")
+    async def compact_session_endpoint(name: str, sid: str, request: Request):
+        """Manually trigger compaction for a session.
+
+        Body is optional:
+        - `{}` or empty: server generates the summary via the session's own
+          provider (same summarizer as auto-triggered compactions).
+        - `{"summary": "..."}`: use the supplied text verbatim, no LLM call.
+
+        Same lifecycle events fire on `/events` as automatic compactions, so
+        any connected WS client sees the work happening. Respects the same
+        pending-tool-call guard as reactive compaction: if the session is
+        mid-tool-loop, returns 409. `compaction_enabled=false` on the agent
+        does NOT gate this endpoint — the client is explicitly asking.
+        """
+        agent = config.agents.get(name)
+        if agent is None:
+            raise HTTPException(404, "unknown agent")
+        if not runtime.session_exists(conn, sid, name):
+            raise HTTPException(404, "unknown session")
+
+        history = runtime.load_history(conn, sid)
+        if runtime.has_pending_tool_calls(history):
+            raise HTTPException(
+                409, "session has unmatched tool calls — wait for the turn to complete"
+            )
+
+        # Empty body is acceptable → server-generated.
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            body = {}
+        if not isinstance(body, dict):
+            raise HTTPException(400, "body must be an object")
+
+        supplied = body.get("summary")
+        if supplied is not None:
+            if not isinstance(supplied, str) or not supplied.strip():
+                raise HTTPException(400, "'summary' must be a non-empty string when provided")
+            # Client-supplied path: skip the LLM call entirely. Still publish
+            # the lifecycle events so WS clients see the same shape.
+            reason = "client-supplied"
+            started = {
+                "type": "compaction_started",
+                "session_id": sid, "agent_name": name,
+                "reason": reason, "input_tokens": None,
+                "context_window": None, "model": agent.model,
+            }
+            broker.publish(sid, started)
+            from .types import CompactionSummary
+            summary_row_id = runtime.append_message(
+                conn, sid, CompactionSummary(text=supplied.strip(), reason=reason)
+            )
+            completed = {
+                "type": "compaction_completed",
+                "session_id": sid, "agent_name": name,
+                "summary": supplied.strip(), "reason": reason,
+                "event_id": summary_row_id,
+            }
+            broker.publish(sid, completed)
+            return {"ok": True, "summary": supplied.strip(), "reason": reason}
+
+        # Server-generated: drive compact_session and publish each event.
+        summary_text = ""
+        fail_info: dict | None = None
+        async for evt in runtime.compact_session(
+            conn=conn, config=config, agent=agent, session_id=sid,
+            reason="client-invoked",
+        ):
+            wire = runtime.event_to_wire(evt)
+            wire["session_id"] = sid
+            wire["agent_name"] = name
+            broker.publish(sid, wire)
+            # Capture terminal state for the HTTP response.
+            from .types import (
+                CompactionCompletedEvent as _CE,
+                CompactionFailedEvent as _CF,
+            )
+            if isinstance(evt, _CE):
+                summary_text = evt.summary
+            elif isinstance(evt, _CF):
+                fail_info = {"code": evt.code, "message": evt.message}
+        if fail_info is not None:
+            return JSONResponse(
+                {"ok": False, "code": fail_info["code"], "message": fail_info["message"]},
+                status_code=502,
+            )
+        return {"ok": True, "summary": summary_text, "reason": "client-invoked"}
 
     # ------------------------------------------------------------------
     # Projects: shared user-visible working directories
@@ -530,7 +739,7 @@ def create_app(config: Config) -> FastAPI:
         if agent is None or not runtime.session_exists(conn, sid, name):
             raise HTTPException(404, "unknown session")
         from .models import context_window_for
-        from .types import SessionContext, TurnMetrics
+        from .types import CompactionSummary, SessionContext, TurnMetrics
 
         history = runtime.load_history(conn, sid)
         contexts = [m for m in history if isinstance(m, SessionContext)]
@@ -539,8 +748,13 @@ def create_app(config: Config) -> FastAPI:
             if isinstance(m, TurnMetrics):
                 latest = m
                 break
+        summaries = [m for m in history if isinstance(m, CompactionSummary)]
+        summary_text = summaries[-1].text if summaries else None
         project = runtime.session_project(conn, sid)
-        system = runtime.system_prompt(agent, contexts, project=project)
+        # Same prompt the next turn builds (the latest summary is folded in).
+        system = runtime.system_prompt(
+            agent, contexts, project=project, compaction_summary=summary_text
+        )
         # Blocks exactly as the prompt renders them: named = last text at
         # first position; unnamed additive.
         latest_by_name = {c.name: c.text for c in contexts if c.name}
@@ -565,9 +779,10 @@ def create_app(config: Config) -> FastAPI:
             "last_input_tokens": latest.input_tokens if latest else None,
             "last_cached_input_tokens": latest.cached_input_tokens if latest else None,
             "context_window": context_window_for(agent.model, agent.max_context_tokens),
-            # This build has no automatic compaction — the field is kept so
-            # clients see one shape against fork and upstream servers.
-            "compactions": 0,
+            "compactions": len(summaries),
+            "compaction_summary_bytes": (
+                len(summary_text.encode("utf-8")) if summary_text is not None else None
+            ),
         }
 
     # ------------------------------------------------------------------
@@ -921,10 +1136,18 @@ def create_app(config: Config) -> FastAPI:
                     continue
                 # Spawn the turn as a background task — multiple sessions can
                 # have turns running concurrently. Their events all flow back
-                # through this same WS via the broker subscription. Registered
-                # HERE, synchronously: the task only self-registers once it
-                # first runs, and a second buffered `user_message` can be read
-                # before that — it must see the turn as running.
+                # through this same WS via the broker subscription.
+                # Optional `timezone` field: IANA zone name the client is in
+                # right now (e.g. "America/Los_Angeles"). Used for the
+                # date-change marker + env-stanza "today's date" line.
+                # Invalid or absent → UTC fallback inside the runtime.
+                client_tz_raw = cmd.get("timezone")
+                client_tz = client_tz_raw if isinstance(client_tz_raw, str) else None
+                speed_raw = cmd.get("speed")
+                speed = speed_raw if isinstance(speed_raw, str) and speed_raw else None
+                # Registered HERE, synchronously: the task only self-registers
+                # once it first runs, and a second buffered `user_message` can
+                # be read before that — it must see the turn as running.
                 task = asyncio.create_task(
                     runtime.run_and_publish(
                         conn=conn,
@@ -932,6 +1155,8 @@ def create_app(config: Config) -> FastAPI:
                         agent=agent,
                         session_id=sid,
                         user_text=text,
+                        client_timezone=client_tz,
+                        speed=speed,
                     )
                 )
                 runtime._active_turns[sid] = task
@@ -946,7 +1171,14 @@ def create_app(config: Config) -> FastAPI:
 
 # Optional protocol capabilities advertised on GET /health. Append only —
 # deployed clients (mine-capstone's bridge) feature-detect on these names.
-HEALTH_FEATURES: tuple[str, ...] = ("mid_turn_input", "max_iterations_override")
+HEALTH_FEATURES: tuple[str, ...] = (
+    "mid_turn_input",
+    "max_iterations_override",
+    # Upstream sync (2026-12): image attachments reach the model on every
+    # provider path (view_media + skill attachments), and sessions compact.
+    "view_media",
+    "compaction",
+)
 
 
 def _check_bearer(header: str, expected: str) -> bool:

@@ -53,6 +53,9 @@ jobs:
           python3 -c 'import json; t = json.load(open("/tmp/rendered.json"))["tools"]; assert t["search_web"] == {"provider": "brave"} and t["brave_search"] == {"api_key": ""} and t["tavily"] == {"api_key": ""}, t'
           TAVILY_API_KEY=dummy deploy/render-config.sh deploy/config/config.json.tmpl > /tmp/rendered-search.json
           python3 -c 'import json; t = json.load(open("/tmp/rendered-search.json"))["tools"]; assert t["search_web"] == {"provider": "tavily"} and t["tavily"] == {"api_key": "dummy"}, t'
+          # Upstream renamed agents.<n>.max_tokens -> max_output_tokens: a stale
+          # key fails config load, a missing one silently drops Talos to 4096.
+          python3 -c 'import json; a = json.load(open("/tmp/rendered.json"))["agents"]["talos"]; assert "max_tokens" not in a and a["max_output_tokens"] == 8192 and a["max_turn_tokens"] >= 1000000, a'
       - name: User-data render test
         # Same drift guard for the cloud-init template: renders through the
         # exact script provision.sh uses, must stay valid YAML, and only

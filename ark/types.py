@@ -7,7 +7,7 @@ provider adapter is responsible for translating to/from its native format.
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Union
 
 # ---------------------------------------------------------------------------
@@ -46,11 +46,12 @@ class ToolResult:
     output: str
     is_error: bool = False
     name: str = ""  # name of the tool that produced this result (required by Google's API)
-    # Images the tool attached for the MODEL to look at (mine-capstone
-    # map.satellite): [{"media_type": "image/png", "data_b64": "..."}].
-    # Anthropic providers render them as image content blocks after the text;
-    # other providers currently drop them (same posture as MCP image content).
-    images: "list[dict[str, str]] | None" = None
+    # Optional media attachments the tool produced (image/pdf/audio/video).
+    # Each entry: {"type": "image" | "pdf" | ..., "path": "<fs path>", "mime": "image/png"}.
+    # Provider adapters read these at message-list build time and translate
+    # to the provider's native tool_result-with-media content shape. See
+    # the view_media built-in tool and docs/sessions.md § Multi-modal.
+    attachments: list[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -70,11 +71,22 @@ class SharedFile:
     """A file the agent has shared with the client via `share_with_client`.
 
     Stored as assistant-side context in conversation history. The bytes live
-    on disk at <workspace>/<path>; clients fetch via the download endpoint."""
+    on disk; clients fetch via the download endpoint matching `root`:
 
-    path: str  # workspace-relative
+    - root == "workspace": `GET /agents/{name}/files/{path}` (path is
+      workspace-relative)
+    - root == "project":   `GET /projects/{project_id}/files/{path}`
+      (path is project-root-relative; `project_id` is the session's bound
+      project at share time)
+
+    Backwards-compat: rows written before this field existed have
+    `root == "workspace"` and `project_id is None`."""
+
+    path: str  # relative to `root`
     description: str = ""
     size: int = 0
+    root: str = "workspace"             # "workspace" | "project"
+    project_id: str | None = None       # populated only when root == "project"
 
 
 @dataclass
@@ -119,11 +131,19 @@ class SessionContext:
 
 @dataclass
 class TurnMetrics:
-    """Per-turn telemetry: token counts reported by the provider.
+    """Per-turn telemetry: token counts + wall-clock timings reported by the
+    provider adapter.
 
-    Persisted in session history so total session cost / context fill can be
-    computed later. NOT sent to the LLM as a conversation turn — the runtime
-    filters these out before passing the message list to the provider."""
+    Persisted in session history so total session cost / context fill /
+    latency can be computed later. NOT sent to the LLM as a conversation
+    turn — the runtime filters these out before passing the message list to
+    the provider.
+
+    `ttft_ms` is time-to-first-token: ms from request send to the first
+    streamed output event (TextDelta, ThinkingDelta, or ToolCallEvent).
+    `duration_ms` is the full stream duration: request send → TurnUsageEvent
+    emission. Both None on rows written before this field existed (loaders
+    fill the default)."""
 
     input_tokens: int
     output_tokens: int
@@ -133,6 +153,8 @@ class TurnMetrics:
     # which is always the TOTAL prompt size.
     cached_input_tokens: int = 0
     cache_write_tokens: int = 0
+    ttft_ms: float | None = None
+    duration_ms: float | None = None
 
 
 @dataclass
@@ -142,6 +164,73 @@ class RunError:
 
     code: str  # one of: context_too_long, rate_limit, auth, other
     message: str
+
+
+@dataclass
+class DateMarker:
+    """Persisted at turn-start when the calendar date differs from the
+    previous UserText in the session — the "wake up, time has passed" cue
+    for the model after a session has been idle for a day or more.
+
+    `from_date`/`to_date` are ISO YYYY-MM-DD in `timezone` — the zone the
+    current turn's client supplied (or "UTC" if none). Clients can render
+    "── Oct 5 (LA time) ──" style dividers using this field.
+
+    The row lives in history with its own kind so clients can render it as
+    a timeline divider (or filter it out of the chat view, same policy as
+    other system markers). The runtime substitutes it with a synthetic
+    UserText notification via `_rewrite_for_llm` when building the LLM's
+    message list, so the model sees an explicit "time has passed"
+    notification at that point in the conversation.
+
+    Only inserted on `conversational` sessions — cron/heartbeat have their
+    own temporal framing."""
+
+    from_date: str   # ISO YYYY-MM-DD of the previous UserText's date in `timezone`
+    to_date: str     # ISO YYYY-MM-DD of the current date in `timezone`
+    elapsed_days: int
+    timezone: str = "UTC"  # IANA zone name used for the comparison
+
+
+@dataclass
+class ProjectAssignmentChanged:
+    """Marker persisted at the moment a session's project assignment changes.
+
+    Both endpoints are nullable: `to_project_id=None` means the session was
+    detached from a project; `from_project_id=None` means it had no project
+    before. Persisted for audit + client-side rendering; substituted for a
+    synthetic UserText when the runtime builds the LLM's message list so the
+    model sees the transition as an event at that point in the timeline.
+
+    Once written, this row is immutable — subsequent reassignments produce
+    new rows, giving an ordered assignment-history."""
+
+    from_project_id: str | None
+    to_project_id: str | None
+    from_project_name: str | None = None
+    to_project_name: str | None = None
+    from_root: str | None = None
+    to_root: str | None = None
+    changed_at: int = 0
+
+
+@dataclass
+class CompactionSummary:
+    """A summary of prior conversation, folded into the system prompt from
+    this row's position forward.
+
+    Persisted in history like any other message so clients can render the
+    compaction as a visual divider and expose the summary text to the user.
+    NOT sent to the LLM as a conversation turn — the runtime slices history
+    at the latest CompactionSummary and folds its `text` into the system
+    prompt as a new stanza.
+
+    Multiple compactions accumulate. The runtime always uses the LATEST one
+    as the slice point; older summaries stay in history as an audit trail
+    of what got dropped and when."""
+
+    text: str
+    reason: str = ""  # e.g. "auto:threshold(0.87)", "reactive:context_too_long"
 
 
 Message = Union[
@@ -154,6 +243,9 @@ Message = Union[
     SessionContext,
     TurnMetrics,
     RunError,
+    CompactionSummary,
+    ProjectAssignmentChanged,
+    DateMarker,
 ]
 
 
@@ -186,7 +278,7 @@ class ThinkingDelta:
 
 @dataclass
 class ToolCallEvent:
-    id: str
+    id: str                # tool-call correlation id (matches ToolResultEvent.call_id)
     name: str
     input: dict[str, Any]
     thought_signature: bytes | None = None  # see ToolCall.thought_signature
@@ -195,6 +287,10 @@ class ToolCallEvent:
     # arrived. The turn loop answers with an error tool result instead of
     # executing the tool with empty arguments.
     truncated: bool = False
+    # messages.id of the corresponding ToolCall row (populated by the
+    # runtime after append_message). See event_to_wire — surfaces as
+    # `event_id` on the wire for durable-cursor dedupe.
+    row_id: int | None = None
 
 
 @dataclass
@@ -202,6 +298,7 @@ class ToolResultEvent:
     call_id: str
     output: str
     is_error: bool = False
+    row_id: int | None = None  # messages.id of ToolResult row
 
 
 @dataclass
@@ -210,6 +307,9 @@ class AssistantTurnEnd:
 
     text: str  # full assembled assistant text for this turn
     stop_reason: str | None = None
+    # messages.id of the corresponding AssistantText row. None when the
+    # turn ended with no text (only tool calls, or an error mid-generation).
+    row_id: int | None = None
 
 
 @dataclass
@@ -228,10 +328,15 @@ class RunEnd:
 
 @dataclass
 class TurnUsageEvent:
-    """Token counts reported by the provider for the just-completed turn.
+    """Token counts + wall-clock timings reported by the provider for the
+    just-completed turn.
 
     Yielded by provider adapters just before AssistantTurnEnd. The runtime
-    persists this as a TurnMetrics message and forwards it to the client."""
+    persists this as a TurnMetrics message and forwards it to the client.
+
+    `ttft_ms` and `duration_ms` are captured by the adapter itself (it is
+    the only place that sees both ends of the stream accurately); None on
+    adapters that don't instrument yet or on a stream with no output."""
 
     input_tokens: int
     output_tokens: int
@@ -240,6 +345,9 @@ class TurnUsageEvent:
     # Prompt-cache telemetry (see TurnMetrics) — 0 when unreported.
     cached_input_tokens: int = 0
     cache_write_tokens: int = 0
+    row_id: int | None = None           # messages.id of TurnMetrics row
+    ttft_ms: float | None = None        # request → first output event
+    duration_ms: float | None = None    # request → final usage chunk
 
 
 @dataclass
@@ -248,6 +356,63 @@ class RunErrorEvent:
 
     code: str  # one of: context_too_long, rate_limit, auth, other
     message: str
+    row_id: int | None = None  # messages.id of RunError row
+
+
+@dataclass
+class CompactionStartedEvent:
+    """Compaction is about to run. Clients can render "Compacting session…"
+    UX while awaiting completed/failed."""
+
+    reason: str            # e.g. "auto:threshold(0.87)", "reactive:context_too_long"
+    input_tokens: int | None = None
+    context_window: int | None = None
+    model: str = ""
+
+
+@dataclass
+class CompactionCompletedEvent:
+    """Compaction succeeded; CompactionSummary row persisted. Subsequent turns
+    will see only the summary + post-compaction messages."""
+
+    summary: str
+    reason: str = ""
+    row_id: int | None = None  # messages.id of CompactionSummary row
+
+
+@dataclass
+class CompactionFailedEvent:
+    """Compaction attempt errored (summarizer call raised). The impending turn
+    proceeds uncompacted and will likely fail with context_too_long, which is
+    the existing recovery path."""
+
+    code: str  # classified provider error code
+    message: str
+    reason: str = ""
+
+
+@dataclass
+class CompactionSkippedEvent:
+    """Proactive threshold was crossed but compaction is disabled for this
+    agent. Emitted once per turn to alert the client without acting."""
+
+    reason: str            # "disabled:threshold(0.87)"
+    input_tokens: int | None = None
+    context_window: int | None = None
+
+
+@dataclass
+class DateMarkerEvent:
+    """A DateMarker was inserted at the start of this turn — the calendar
+    date changed (in `timezone`) since the previous user turn. Published
+    to the broker so live WS clients can advance their durable cursor
+    (via `event_id`) and render a date divider in their timeline."""
+
+    from_date: str
+    to_date: str
+    elapsed_days: int
+    timezone: str = "UTC"
+    row_id: int | None = None  # messages.id of the DateMarker row
 
 
 @dataclass
@@ -256,10 +421,12 @@ class UserMessageInjected:
     input) and was just drained into the model's history — after a
     tool-results batch, before the next provider call. ``client_message_id``
     echoes the id the client sent with its ``user_message`` (None if it sent
-    none)."""
+    none). ``row_id`` is the persisted UserText row (surfaces as
+    ``event_id`` on the wire, like every other persisted event)."""
 
     text: str
     client_message_id: str | None = None
+    row_id: int | None = None
 
 
 ProviderEvent = Union[
@@ -275,6 +442,11 @@ RuntimeEvent = Union[
     TurnUsageEvent,
     RunErrorEvent,
     UserMessageInjected,
+    CompactionStartedEvent,
+    CompactionCompletedEvent,
+    CompactionFailedEvent,
+    CompactionSkippedEvent,
+    DateMarkerEvent,
 ]
 
 
@@ -308,8 +480,8 @@ def message_to_row(msg: Message) -> tuple[str, dict[str, Any]]:
         }
         if msg.name:
             body["name"] = msg.name
-        if msg.images:
-            body["images"] = msg.images
+        if msg.attachments:
+            body["attachments"] = list(msg.attachments)
         return "tool_result", body
     if isinstance(msg, UploadMessage):
         return "upload", {
@@ -318,11 +490,18 @@ def message_to_row(msg: Message) -> tuple[str, dict[str, Any]]:
             "size": msg.size,
         }
     if isinstance(msg, SharedFile):
-        return "shared_file", {
+        body: dict[str, Any] = {
             "path": msg.path,
             "description": msg.description,
             "size": msg.size,
         }
+        # Keep the on-disk row small for the common (workspace) case:
+        # include the new fields only when they differ from the defaults.
+        if msg.root != "workspace":
+            body["root"] = msg.root
+        if msg.project_id is not None:
+            body["project_id"] = msg.project_id
+        return "shared_file", body
     if isinstance(msg, SessionContext):
         body: dict[str, Any] = {"text": msg.text}
         if msg.name:
@@ -338,9 +517,32 @@ def message_to_row(msg: Message) -> tuple[str, dict[str, Any]]:
             body["cached_input_tokens"] = msg.cached_input_tokens
         if msg.cache_write_tokens:
             body["cache_write_tokens"] = msg.cache_write_tokens
+        if msg.ttft_ms is not None:
+            body["ttft_ms"] = msg.ttft_ms
+        if msg.duration_ms is not None:
+            body["duration_ms"] = msg.duration_ms
         return "turn_metrics", body
     if isinstance(msg, RunError):
         return "run_error", {"code": msg.code, "message": msg.message}
+    if isinstance(msg, CompactionSummary):
+        return "compaction_summary", {"text": msg.text, "reason": msg.reason}
+    if isinstance(msg, ProjectAssignmentChanged):
+        return "project_assignment_changed", {
+            "from_project_id": msg.from_project_id,
+            "to_project_id": msg.to_project_id,
+            "from_project_name": msg.from_project_name,
+            "to_project_name": msg.to_project_name,
+            "from_root": msg.from_root,
+            "to_root": msg.to_root,
+            "changed_at": msg.changed_at,
+        }
+    if isinstance(msg, DateMarker):
+        return "date_marker", {
+            "from_date": msg.from_date,
+            "to_date": msg.to_date,
+            "elapsed_days": msg.elapsed_days,
+            "timezone": msg.timezone,
+        }
     raise TypeError(f"unknown message type: {type(msg).__name__}")
 
 
@@ -364,7 +566,7 @@ def message_from_row(role: str, content: dict[str, Any]) -> Message:
             output=content["output"],
             is_error=content.get("is_error", False),
             name=content.get("name", ""),
-            images=content.get("images"),
+            attachments=list(content.get("attachments") or []),
         )
     if role == "upload":
         return UploadMessage(
@@ -377,17 +579,44 @@ def message_from_row(role: str, content: dict[str, Any]) -> Message:
             path=content["path"],
             description=content.get("description", ""),
             size=content.get("size", 0),
+            root=content.get("root", "workspace"),
+            project_id=content.get("project_id"),
         )
     if role == "session_context":
         return SessionContext(text=content["text"], name=content.get("name"))
     if role == "turn_metrics":
+        ttft = content.get("ttft_ms")
+        dur = content.get("duration_ms")
         return TurnMetrics(
             input_tokens=int(content.get("input_tokens", 0)),
             output_tokens=int(content.get("output_tokens", 0)),
             model=content.get("model", ""),
             cached_input_tokens=int(content.get("cached_input_tokens", 0)),
             cache_write_tokens=int(content.get("cache_write_tokens", 0)),
+            ttft_ms=float(ttft) if ttft is not None else None,
+            duration_ms=float(dur) if dur is not None else None,
         )
     if role == "run_error":
         return RunError(code=content.get("code", "other"), message=content.get("message", ""))
+    if role == "compaction_summary":
+        return CompactionSummary(
+            text=content.get("text", ""), reason=content.get("reason", "")
+        )
+    if role == "project_assignment_changed":
+        return ProjectAssignmentChanged(
+            from_project_id=content.get("from_project_id"),
+            to_project_id=content.get("to_project_id"),
+            from_project_name=content.get("from_project_name"),
+            to_project_name=content.get("to_project_name"),
+            from_root=content.get("from_root"),
+            to_root=content.get("to_root"),
+            changed_at=int(content.get("changed_at", 0)),
+        )
+    if role == "date_marker":
+        return DateMarker(
+            from_date=content.get("from_date", ""),
+            to_date=content.get("to_date", ""),
+            elapsed_days=int(content.get("elapsed_days", 0)),
+            timezone=content.get("timezone", "UTC"),
+        )
     raise ValueError(f"unknown role: {role}")
