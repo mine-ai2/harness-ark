@@ -418,6 +418,33 @@ async def test_reactive_compaction_on_context_too_long_retries(ark_home, tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_reactive_compaction_keeps_the_client_message_id(ark_home, tmp_path):
+    """The reactive path deletes the user row and re-appends it after the
+    summary — the re-appended row must still carry the client's id, or a
+    later rewind/fork can't name this turn."""
+    cfg = _cfg(tmp_path, threshold=0.99, max_context=1000)
+    conn = db.init_db()
+    sid = runtime.create_session(conn, "scribe", "conversational")
+    for i in range(6):
+        runtime.append_message(conn, sid, UserText(text=f"u{i}"))
+        runtime.append_message(conn, sid, AssistantText(text=f"a{i}"))
+    provider = _ScriptedProvider([
+        [Exception("prompt is too long")],
+        [TextDelta(text="SUMMARY"), AssistantTurnEnd(text="SUMMARY", stop_reason="end")],
+        [TextDelta(text="ok"), AssistantTurnEnd(text="ok", stop_reason="end")],
+    ])
+    async for _ in runtime.run_user_turn(
+        conn=conn, config=cfg, agent=cfg.agents["scribe"],
+        session_id=sid, user_text="my question", client_message_id="msg-42",
+        provider_factory=_factory(provider),
+    ):
+        pass
+    history = runtime.load_history(conn, sid)
+    summary_at = next(i for i, m in enumerate(history) if isinstance(m, CompactionSummary))
+    assert history[summary_at + 1] == UserText(text="my question", client_message_id="msg-42")
+
+
+@pytest.mark.asyncio
 async def test_reactive_compaction_not_used_twice_in_same_turn(ark_home, tmp_path):
     """If context_too_long fires a second time after a successful compaction,
     the runtime does NOT compact again — falls through to the error path."""

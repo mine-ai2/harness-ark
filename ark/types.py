@@ -21,6 +21,10 @@ class UserText:
     # True when this text arrived WHILE a turn was running and was injected
     # between tool iterations (mid-turn input) — not the start of a turn.
     mid_turn: bool = False
+    # The client's own id for this message (the `client_message_id` of the
+    # `user_message` command), kept so a client can later name this turn
+    # when it rewinds or forks the session. None when the client sent none.
+    client_message_id: str | None = None
 
 
 @dataclass
@@ -461,6 +465,8 @@ def message_to_row(msg: Message) -> tuple[str, dict[str, Any]]:
         body: dict[str, Any] = {"text": msg.text}
         if msg.mid_turn:
             body["mid_turn"] = True
+        if msg.client_message_id is not None:
+            body["client_message_id"] = msg.client_message_id
         return "user", body
     if isinstance(msg, AssistantText):
         body: dict[str, Any] = {"text": msg.text}
@@ -548,7 +554,11 @@ def message_to_row(msg: Message) -> tuple[str, dict[str, Any]]:
 
 def message_from_row(role: str, content: dict[str, Any]) -> Message:
     if role == "user":
-        return UserText(text=content["text"], mid_turn=bool(content.get("mid_turn")))
+        return UserText(
+            text=content["text"],
+            mid_turn=bool(content.get("mid_turn")),
+            client_message_id=content.get("client_message_id"),
+        )
     if role == "assistant":
         return AssistantText(text=content["text"], injected_from=content.get("injected_from"))
     if role == "tool_call":

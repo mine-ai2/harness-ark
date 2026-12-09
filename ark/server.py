@@ -13,7 +13,18 @@ from typing import Any
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 
-from . import broker, db, file_watcher, mcp, projects, runtime, skills, tools, workspace as ws
+from . import (
+    broker,
+    db,
+    file_watcher,
+    mcp,
+    projects,
+    runtime,
+    session_ops,
+    skills,
+    tools,
+    workspace as ws,
+)
 from .config import Config
 from .scheduler import Scheduler
 from .types import AssistantText, UploadMessage, message_from_row
@@ -526,6 +537,100 @@ def create_app(config: Config) -> FastAPI:
                 status_code=502,
             )
         return {"ok": True, "summary": summary_text, "reason": "client-invoked"}
+
+    @app.post("/agents/{name}/sessions/{sid}/rewind")
+    async def rewind_session_endpoint(name: str, sid: str, request: Request):
+        """Forget a turn: delete its opener and everything after it.
+
+        Body: `{"anchor": {...}, "require_latest"?: bool, "missing_ok"?: bool}`
+        — see `session_ops` for the anchor forms. `require_latest` refuses
+        (409 `not_latest`) when a later turn exists; `missing_ok` answers an
+        unknown anchor with `found: false` instead of a 422.
+
+        → `{ok, found, removed, kept, text, client_message_id, cut_seq}`;
+        publishes `session_rewound`. 409 `turn_running` while a turn runs.
+        """
+        if name not in config.agents:
+            raise HTTPException(404, "unknown agent")
+        if not runtime.session_exists(conn, sid, name):
+            raise HTTPException(404, "unknown session")
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            body = None
+        # No await below this line: the check-and-cut must not interleave
+        # with a turn writing to the shared connection.
+        try:
+            if not isinstance(body, dict):
+                raise session_ops.SessionOpError(400, "bad_request", "expected a JSON object body")
+            anchor = session_ops.parse_anchor(body.get("anchor"))
+            result = session_ops.rewind(
+                conn,
+                sid,
+                anchor,
+                require_latest=body.get("require_latest") is True,
+                missing_ok=body.get("missing_ok") is True,
+            )
+        except session_ops.SessionOpError as exc:
+            return _session_op_error(exc)
+        if result["found"]:
+            broker.publish(
+                sid,
+                {
+                    "type": "session_rewound",
+                    "session_id": sid,
+                    "agent_name": name,
+                    "removed": result["removed"],
+                    "cut_seq": result["cut_seq"],
+                    "client_message_id": result["client_message_id"],
+                },
+            )
+        return result
+
+    @app.post("/agents/{name}/sessions/{sid}/fork")
+    async def fork_session_endpoint(name: str, sid: str, request: Request):
+        """Copy this session's history into a new session, through the end
+        of the anchored turn (or all of it, with no anchor).
+
+        Body (optional): `{"anchor"?: {...}, "remap_client_message_ids"?:
+        {"<old>": "<new>", ...}}`.
+
+        → 201 `{id, forked_from, copied, first_id, last_id, through_seq}`.
+        409 `turn_running` when the anchored turn (or, with no anchor, any
+        turn) is still running.
+        """
+        if name not in config.agents:
+            raise HTTPException(404, "unknown agent")
+        if not runtime.session_exists(conn, sid, name):
+            raise HTTPException(404, "unknown session")
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            body = {}
+        # No await below this line (see rewind).
+        try:
+            if body is None:
+                body = {}
+            if not isinstance(body, dict):
+                raise session_ops.SessionOpError(400, "bad_request", "body must be an object")
+            raw_anchor = body.get("anchor")
+            anchor = session_ops.parse_anchor(raw_anchor) if raw_anchor is not None else None
+            remap = body.get("remap_client_message_ids")
+            if remap is not None and not (
+                isinstance(remap, dict)
+                and all(isinstance(k, str) and isinstance(v, str) for k, v in remap.items())
+            ):
+                raise session_ops.SessionOpError(
+                    400,
+                    "bad_request",
+                    "'remap_client_message_ids' must map strings to strings",
+                )
+            result = session_ops.fork(
+                conn, sid, anchor, remap_client_message_ids=remap
+            )
+        except session_ops.SessionOpError as exc:
+            return _session_op_error(exc)
+        return JSONResponse(result, status_code=201)
 
     # ------------------------------------------------------------------
     # Projects: shared user-visible working directories
@@ -1157,6 +1262,7 @@ def create_app(config: Config) -> FastAPI:
                         user_text=text,
                         client_timezone=client_tz,
                         speed=speed,
+                        client_message_id=client_message_id,
                     )
                 )
                 runtime._active_turns[sid] = task
@@ -1178,7 +1284,18 @@ HEALTH_FEATURES: tuple[str, ...] = (
     # provider path (view_media + skill attachments), and sessions compact.
     "view_media",
     "compaction",
+    # Session history surgery: POST …/sessions/{sid}/rewind and …/fork, and
+    # `client_message_id` stored on UserText rows (the anchor they take).
+    "rewind",
+    "fork",
 )
+
+
+def _session_op_error(exc: "session_ops.SessionOpError") -> JSONResponse:
+    return JSONResponse(
+        {"ok": False, "code": exc.code, "message": exc.message},
+        status_code=exc.status,
+    )
 
 
 def _check_bearer(header: str, expected: str) -> bool:

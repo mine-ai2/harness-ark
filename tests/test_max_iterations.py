@@ -351,6 +351,7 @@ def test_health_advertises_max_iterations_override(ark_home, tmp_path):
         "ok": True,
         "features": [
             "mid_turn_input", "max_iterations_override", "view_media", "compaction",
+            "rewind", "fork",
         ],
     }
 

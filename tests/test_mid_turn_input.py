@@ -133,12 +133,17 @@ async def test_queued_message_is_injected_between_tool_iterations(
     # The second provider call saw the injected text right after the result.
     second = seen_messages[1]
     assert isinstance(second[-2], ToolResult)
-    assert second[-1] == UserText(text="also check last month", mid_turn=True)
+    assert second[-1] == UserText(
+        text="also check last month", mid_turn=True, client_message_id="c-1"
+    )
     # Durable: persisted at its injection point.
     history = runtime.load_history(conn, sid)
     kinds = [type(m).__name__ for m in history]
     injected_row = history[kinds.index("ToolResult") + 1]
-    assert injected_row == UserText(text="also check last month", mid_turn=True)
+    # The client's id rides on the stored row (rewind/fork anchor by it).
+    assert injected_row == UserText(
+        text="also check last month", mid_turn=True, client_message_id="c-1"
+    )
     assert history[0] == UserText(text="summarize")  # turn starts stay unflagged
     assert runtime._active_turns == {} and runtime._turn_inboxes == {}
 
@@ -267,6 +272,32 @@ def test_back_to_back_messages_never_start_a_second_turn_and_stop_reports_undeli
         {"client_message_id": "m-3", "text": "and that"},
     ]
     assert runtime._active_turns == {} and runtime._turn_inboxes == {}
+
+
+def test_ws_turn_opener_stores_its_client_message_id(ark_home, tmp_path, monkeypatch):
+    """The id on the `user_message` command that STARTS a turn is stored on
+    its UserText — the anchor rewind/fork take."""
+
+    class _Answer:
+        async def stream_turn(self, **_kwargs):
+            yield TextDelta(text="hi")
+            yield AssistantTurnEnd(text="hi", stop_reason="end_turn")
+
+    monkeypatch.setattr(runtime, "make_provider", lambda *_a, **_k: _Answer())
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    client = TestClient(create_app(make_config(ws_dir)))
+    conn = db.init_db()
+    sid = runtime.create_session(conn, "scribe", "conversational")
+
+    with client.websocket_connect("/events?token=x") as ws:
+        ws.send_json(
+            {"type": "user_message", "session_id": sid, "text": "go", "client_message_id": "m-1"}
+        )
+        _recv_until(ws, "done", sid)
+
+    history = runtime.load_history(conn, sid)
+    assert history[0] == UserText(text="go", client_message_id="m-1")
 
 
 def test_non_string_client_message_id_is_an_error_frame(ark_home, tmp_path):

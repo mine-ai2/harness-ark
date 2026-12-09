@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased — session fork + rewind
+
+- **`UserText.client_message_id`.** The `client_message_id` a client sends
+  with `user_message` is now stored on the `UserText` row (turn openers and
+  mid-turn input alike, and kept across the reactive-compaction re-append),
+  and shows in `/history` and `GET /events` data. Stored only when sent, so
+  older rows are unchanged.
+- **`POST /agents/{name}/sessions/{sid}/rewind`** forgets a turn: deletes its
+  opener and everything after it (plus a `DateMarker` written for it),
+  keeping later uploads, context blocks and project changes in place.
+  Publishes `session_rewound`.
+- **`POST /agents/{name}/sessions/{sid}/fork`** copies a session's history
+  through the end of a turn (or all of it) into a new session with the same
+  project and metadata, optionally renaming the copied rows'
+  `client_message_id`s.
+- Both name a turn by an anchor (`client_message_id`, `message_id`, or the
+  legacy `opener_from_end` + `expect_text`) and refuse while the affected
+  turn runs. `/health` adds `rewind` and `fork` to `features`.
+
 ## Unreleased — upstream sync (druths/ark, through 2026-11-10)
 
 Merged upstream's 21 commits into the fork (`sync/ark-2026-12-08`). What

@@ -540,6 +540,9 @@ druths/ark` (the sync script adds the `upstream` remote if missing).
     follow-up per parallel tool-result run on the OpenAI/OpenRouter path.
   - Tool-result images use upstream's `attachments` (`view_media`); our
     in-band `__ark_images__` path (druths/ark#5) is retired.
+  - **Session fork + rewind** (`ark/session_ops.py`, `POST …/rewind` and
+    `…/fork`, `UserText.client_message_id`; mine-capstone Talos Retry and
+    "Branch in new chat"). Generic — an upstream-PR candidate.
 
 **Process:** run [scripts/sync-upstream.sh](scripts/sync-upstream.sh) from
 any clean checkout. It fetches both remotes; if upstream is already
