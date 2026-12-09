@@ -1256,6 +1256,7 @@ async def run_user_turn(
     max_tokens: int | None = None,
     client_timezone: str | None = None,
     speed: str | None = None,
+    client_message_id: str | None = None,
 ) -> AsyncIterator[RuntimeEvent]:
     """Persist the user message, then drive the model → tools → model loop.
 
@@ -1274,6 +1275,10 @@ async def run_user_turn(
     turn's `user_message` frame (or None/invalid → UTC). Used for the
     DateMarker comparison and the Environment stanza's "today's date"
     line. Falls back to UTC via `_coerce_tz`.
+
+    `client_message_id` is the client's id for this user message (the
+    `user_message` command's field); it is stored on the `UserText` row so
+    the client can later name this turn to `rewind` or `fork`.
     """
 
     # Late-bound default: resolve the module attribute at call time so tests
@@ -1344,7 +1349,9 @@ async def run_user_turn(
     if date_marker_evt is not None:
         yield date_marker_evt
 
-    append_message(conn, session_id, UserText(text=user_text))
+    append_message(
+        conn, session_id, UserText(text=user_text, client_message_id=client_message_id)
+    )
 
     provider_cfg = config.providers[agent.provider]
     provider = provider_factory(
@@ -1410,7 +1417,13 @@ async def run_user_turn(
             # `done.undelivered` by run_and_publish, never silently dropped.
             for queued in _drain_inbox(session_id):
                 injected_id = append_message(
-                    conn, session_id, UserText(text=queued["text"], mid_turn=True)
+                    conn,
+                    session_id,
+                    UserText(
+                        text=queued["text"],
+                        mid_turn=True,
+                        client_message_id=queued["client_message_id"],
+                    ),
                 )
                 yield UserMessageInjected(
                     text=queued["text"],
@@ -1560,7 +1573,14 @@ async def run_user_turn(
                             yield c_evt
                             if isinstance(c_evt, CompactionCompletedEvent):
                                 success = True
-                        append_message(conn, session_id, UserText(text=last.text))
+                        append_message(
+                            conn,
+                            session_id,
+                            UserText(
+                                text=last.text,
+                                client_message_id=last.client_message_id,
+                            ),
+                        )
                         if success:
                             # Retry this same iteration with the compacted
                             # history.
@@ -1891,6 +1911,7 @@ async def run_and_publish(
     max_tokens: int | None = None,
     client_timezone: str | None = None,
     speed: str | None = None,
+    client_message_id: str | None = None,
 ) -> None:
     """Drive a user turn and publish each event to the broker.
 
@@ -1904,7 +1925,9 @@ async def run_and_publish(
     DEFAULT_TURN_TOKEN_BUDGET.
 
     `client_timezone` is the IANA zone the client supplied on the
-    `user_message` frame (or None → UTC fallback). See `run_user_turn`.
+    `user_message` frame (or None → UTC fallback); `client_message_id` is the
+    frame's id for this message, stored on its `UserText`. See
+    `run_user_turn`.
     """
 
     task = asyncio.current_task()
@@ -1920,6 +1943,7 @@ async def run_and_publish(
             max_tokens=max_tokens,
             client_timezone=client_timezone,
             speed=speed,
+            client_message_id=client_message_id,
         ):
             wire = event_to_wire(evt)
             wire["session_id"] = session_id

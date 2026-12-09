@@ -132,6 +132,29 @@ def test_get_events_translates_injected_message_kind(ark_home, tmp_path):
     assert events[-1]["data"] == {"text": "cron tick", "from_session_id": "src-xyz"}
 
 
+def test_get_events_carries_client_message_id_on_user_rows(ark_home, tmp_path):
+    """Catch-up (and /history) expose the client's id for a user message so
+    the client can anchor a rewind/fork on it; None when it sent none."""
+    client, app = _make_client(ark_home, tmp_path)
+    H = {"Authorization": "Bearer x"}
+    sid = client.post("/agents/scribe/sessions", headers=H).json()["id"]
+    runtime.append_message(app.state.conn, sid, UserText(text="a", client_message_id="m-1"))
+    runtime.append_message(app.state.conn, sid, UserText(text="b"))
+
+    events = [e for e in client.get("/events", headers=H).json()["events"] if e["session_id"] == sid]
+    assert [e["data"]["client_message_id"] for e in events] == ["m-1", None]
+    history = client.get(f"/agents/scribe/sessions/{sid}/history", headers=H).json()
+    assert history[0]["data"] == {"text": "a", "mid_turn": False, "client_message_id": "m-1"}
+    # Stored only when set — legacy-shaped rows stay byte-identical.
+    raw = app.state.conn.execute(
+        "SELECT content_json FROM messages WHERE session_id = ? ORDER BY seq", (sid,)
+    ).fetchall()
+    assert [json.loads(r[0]) for r in raw] == [
+        {"text": "a", "client_message_id": "m-1"},
+        {"text": "b"},
+    ]
+
+
 def test_get_events_requires_auth(ark_home, tmp_path):
     client, _ = _make_client(ark_home, tmp_path)
     r = client.get("/events")

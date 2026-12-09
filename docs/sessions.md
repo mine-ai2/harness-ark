@@ -58,6 +58,9 @@ Returns every message in the session, ordered chronologically. `kind` is the
 class name of the message (`UserText`, `AssistantText`, `ToolCall`,
 `ToolResult`, `UploadMessage`, `SharedFile`, `SessionContext`,
 `CompactionSummary`, `ProjectAssignmentChanged`, `DateMarker`).
+`UserText` data is `{text, mid_turn, client_message_id}` — the last is the
+id the client sent with the `user_message` (null when it sent none), the
+anchor [rewind](#rewind-a-session) and [fork](#fork-a-session) take.
 
 ### Delete a session
 
@@ -69,6 +72,90 @@ DELETE /agents/{name}/sessions/{sid}
 Deletes the session row and (via cascade) all of its messages. Workspace
 files survive — they're agent-scoped, not session-scoped. See
 [files.md](files.md) for the file lifecycle nuance.
+
+### Rewind a session
+
+```
+POST /agents/{name}/sessions/{sid}/rewind
+Body: {
+  "anchor": { ... },              // see "Anchors" below
+  "require_latest"?: bool,        // refuse when a later turn exists
+  "missing_ok"?: bool             // unknown anchor → found:false, not 422
+}
+→ 200 {
+  "ok": true, "found": true,
+  "removed": <rows deleted>, "kept": <rows kept after the cut>,
+  "text": "<the opener's text>", "client_message_id": "<id>" | null,
+  "cut_seq": <seq of the first row cut>
+}
+```
+
+Forgets a turn: deletes its opener and every row after it, including later
+turns, plus a `DateMarker` written directly before the opener (the next
+turn writes its own). Rows after the cut that record state still true
+outside the conversation — `UploadMessage`, `SessionContext`,
+`ProjectAssignmentChanged` — stay, with their ids and order. The session's
+loaded skills are reset. Publishes `{"type": "session_rewound",
+session_id, agent_name, removed, cut_seq, client_message_id}` (not when
+`found` is false). The usual client pattern for "retry": rewind the latest
+turn with `require_latest`, then send the same text again as a new
+`user_message`.
+
+### Fork a session
+
+```
+POST /agents/{name}/sessions/{sid}/fork
+Body (optional): {
+  "anchor"?: { ... },                             // omit → copy everything
+  "remap_client_message_ids"?: {"<old>": "<new>"}
+}
+→ 201 {
+  "id": "<new session uuid>", "forked_from": "<sid>",
+  "copied": <rows>, "first_id": <int> | null, "last_id": <int> | null,
+  "through_seq": <source seq of the last copied turn row> | null
+}
+```
+
+Creates a session for the same agent with the source's kind, project and
+metadata, whose history is a copy of every row up to the end of the
+anchored turn — the last row the turn itself wrote (assistant text, tool
+calls/results, turn metrics, run errors, mid-turn input, shared files) —
+plus every `SessionContext` written after that point (context is
+timeless). Rows written between turns after the anchored turn (uploads,
+date markers, compaction summaries, the next turn) are not copied. Copies
+get new ids (`first_id`…`last_id`, so a client mirroring `/events` can
+skip them), `seq` from 0, and the source's `created_at`. Workspace files
+are shared, so copied upload rows still point at real files.
+`remap_client_message_ids` renames the copied user rows' ids, for a client
+that stores its own copy of the transcript under new ids.
+
+### Anchors
+
+Rewind and fork name a turn by its **opener** — the `UserText` that started
+it (not mid-turn input). Exactly one form:
+
+| Anchor | Matches |
+|---|---|
+| `{"client_message_id": "<id>"}` | the opener whose stored `client_message_id` is `<id>` (the latest, if repeated) |
+| `{"message_id": <int>}` | the opener row with that global `messages.id` |
+| `{"opener_from_end": <k>, "expect_text": "<text>"}` | the k-th opener counting back from the latest (0 = latest), whose text equals `<text>` (whitespace-trimmed) — for rows stored before the client sent ids |
+
+Errors use `{"ok": false, "code", "message"}`:
+
+| Status | `code` | When |
+|---|---|---|
+| 400 | `bad_anchor` | the anchor is missing or malformed |
+| 400 | `bad_request` | the body is not an object (fork: bad `remap_client_message_ids`) |
+| 404 | — (`detail`) | unknown agent or session |
+| 409 | `turn_running` | rewind: any turn is running; fork: the anchored turn (or, with no anchor, any turn) is running |
+| 409 | `not_latest` | rewind with `require_latest` and a later turn exists |
+| 422 | `anchor_not_found` | no such opener (or the `message_id` is not a user message) |
+| 422 | `anchor_mid_turn` | the anchor names mid-turn input, not a turn's opener |
+| 422 | `anchor_mismatch` | `opener_from_end` lands on a turn with different text |
+
+The read and the cut run in one `BEGIN IMMEDIATE` transaction with no
+`await` inside, so they can't interleave with a turn writing to the same
+connection. `GET /health` lists `rewind` and `fork` in `features`.
 
 ## Per-session context
 
@@ -486,7 +573,7 @@ different identifier space.
 
 | Command | Required fields | Effect |
 |---|---|---|
-| `user_message` | `session_id`, `text`, optional `client_message_id` (string), optional `timezone` (IANA zone, e.g. `"America/Los_Angeles"`), optional `speed` (e.g. `"fast"`) | No turn running → start a new turn in that session. Multiple sessions can have turns running concurrently — events stream back tagged with their `session_id`. A turn already running for the session → the message is queued INTO that turn ([Mid-turn input](#mid-turn-input)); a session never has two concurrent turns from this command. If `timezone` is included, the server uses it for the [Date markers](#date-markers) comparison and the Environment stanza's "today's date" line (otherwise UTC). Invalid or non-string → silent fallback to UTC. If `speed` is included, see [Speed hints](#speed-hints) — it's a per-turn, provider-specific routing nudge, strictly a hint. `timezone`/`speed` are ignored on a message queued into a running turn. |
+| `user_message` | `session_id`, `text`, optional `client_message_id` (string — stored on the `UserText`, see [Anchors](#anchors)), optional `timezone` (IANA zone, e.g. `"America/Los_Angeles"`), optional `speed` (e.g. `"fast"`) | No turn running → start a new turn in that session. Multiple sessions can have turns running concurrently — events stream back tagged with their `session_id`. A turn already running for the session → the message is queued INTO that turn ([Mid-turn input](#mid-turn-input)); a session never has two concurrent turns from this command. If `timezone` is included, the server uses it for the [Date markers](#date-markers) comparison and the Environment stanza's "today's date" line (otherwise UTC). Invalid or non-string → silent fallback to UTC. If `speed` is included, see [Speed hints](#speed-hints) — it's a per-turn, provider-specific routing nudge, strictly a hint. `timezone`/`speed` are ignored on a message queued into a running turn. |
 | `stop` | `session_id` | Cancel the in-flight turn for that session. Fire-and-forget: the cancellation lands as a terminal `done {"stopped": true, "stop_reason": "stopped"}` on the events stream (with `undelivered` for queued mid-turn input). Silent no-op when no turn is running. Also terminates any in-flight `run_command` process group (SIGTERM immediately, SIGKILL after a 5s grace) so long-running shell commands don't outlive the cancel. |
 
 Per-session context is **not** added over the WS — it's a REST operation
