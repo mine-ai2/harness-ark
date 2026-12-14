@@ -494,6 +494,7 @@ right session.
 | `assistant_delta` | `text` | Streaming assistant text |
 | `assistant_message` | `text` | End of one provider turn |
 | `thinking` | `delta` | Extended-thinking text (Gemini/Anthropic) |
+| `progress` | `phase`, `iteration`, `max_iterations`, `elapsed_ms`, `turn_elapsed_ms`, plus per phase: `activity`, `tool`, `reasoning_chars`, `text_chars`, `tool_args_chars`, `call_id`, `tool_index`, `tool_count`, `duration_ms`, `error`, `attempt` (unset fields omitted) | What a running turn is doing right now. See [Turn progress](#turn-progress). |
 | `tool_call` | `id`, `name`, `input`, `truncated`? | Model invoked a tool. `truncated: true` (omitted otherwise) marks a call whose arguments were cut off by the output limit — it is answered with an error result, never executed. |
 | `tool_result` | `id`, `output`, `error` | Tool returned |
 | `turn_usage` | `input_tokens`, `output_tokens`, `model`, `context_window` | Per-turn token counts (`context_window` is null if unknown). See [Usage tracking](#usage-tracking) below. |
@@ -512,6 +513,34 @@ right session.
 Every event also carries `session_id` and (except for the broad "error" case
 where the session couldn't be identified) `agent_name`.
 
+### Turn progress
+
+While a turn runs, Ark sends ephemeral `progress` frames so a client can say
+what the agent is doing instead of showing a bare spinner (advertised as the
+`progress` feature on `GET /health`). They are never persisted and never
+replayed by catch-up; a client that misses one simply waits for the next.
+
+| `phase` | When | Extra fields |
+|---|---|---|
+| `model_start` | A provider call begins (step `iteration` of `max_iterations`). On a throttled/unavailable provider the retry is announced before the back-off wait, with `attempt` (1, 2, …). | `attempt`? |
+| `model_tick` | The provider call is still running: at most every 2 s while output arrives, and every 5 s when nothing arrives. | `activity`, `tool`?, `reasoning_chars`, `text_chars`, `tool_args_chars` |
+| `tool_start` | A tool begins. | `tool`, `call_id`, `tool_index`, `tool_count` |
+| `tool_tick` | The tool is still running (every 5 s). | same as `tool_start` |
+| `tool_end` | The tool returned. | same as `tool_start`, plus `duration_ms`, `error` |
+
+`activity` is what the model is producing: `waiting` (no output yet),
+`thinking` (reasoning — counted, never surfaced as text), `writing` (reply
+text), or `tool_call` (writing a tool call's arguments; `tool` names the
+tool as soon as the model has written its name). The `*_chars` counters are
+cumulative for the current provider call. `elapsed_ms` is time in the
+current phase (this provider call, this tool); `turn_elapsed_ms` is time
+since the turn started.
+
+On OpenAI-compatible providers, reasoning (`delta.reasoning` /
+`delta.reasoning_content`) and tool-call arguments still being written are
+reported only through these counters: they do not count as streamed output,
+so a provider failure after reasoning alone is still retried.
+
 ### Event ids
 
 Events that correspond to a **persisted `messages` row** carry an
@@ -528,6 +557,7 @@ saw via the live stream — no time-window text-hash dedupe required.
 | `assistant_delta` | No (streamed segments — final `AssistantText` at turn end) | No |
 | `assistant_message` | Yes (`AssistantText`) | **Yes** (when the turn produced text) |
 | `thinking` | No | No |
+| `progress` | No (liveness) | No |
 | `tool_call` | Yes (`ToolCall`) but persisted at TurnEnd, after this frame ships | **No** — see note below |
 | `tool_result` | Yes (`ToolResult`) | **Yes** |
 | `turn_usage` | Yes (`TurnMetrics`) | **Yes** |

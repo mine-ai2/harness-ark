@@ -281,6 +281,23 @@ class ThinkingDelta:
 
 
 @dataclass
+class StreamActivity:
+    """Provider output that is NOT client-visible (mine-capstone#1426).
+
+    Two kinds today: reasoning a provider streams that Ark does not surface
+    as text (OpenAI-compatible `delta.reasoning`, e.g. Kimi via OpenRouter),
+    and tool-call argument chunks while the model is still writing the call
+    (they only become a ToolCallEvent once the stream ends). The turn loop
+    folds these into `progress` frames and never yields them; they do NOT
+    count as emitted output, so a provider failure after reasoning alone is
+    still retried."""
+
+    kind: str               # "reasoning" | "tool_args"
+    chars: int              # characters in this chunk
+    tool: str | None = None  # tool being written (tool_args), once known
+
+
+@dataclass
 class ToolCallEvent:
     id: str                # tool-call correlation id (matches ToolResultEvent.call_id)
     name: str
@@ -328,6 +345,47 @@ class RunEnd:
     stop_reason: str | None = None
     iterations: int | None = None
     max_iterations: int | None = None
+
+
+@dataclass
+class ProgressEvent:
+    """What a running turn is doing right now (mine-capstone#1426).
+
+    Never persisted and never yielded by `run_user_turn`: the loop hands
+    these to its `progress` callback, which `run_and_publish` sends straight
+    to the broker as `progress` wire frames. Phases:
+
+    - `model_start` — a provider call begins (`attempt` > 0 on a retry,
+      sent before the back-off wait);
+    - `model_tick` — the call is still running: at most every
+      PROGRESS_MIN_INTERVAL_S while output arrives, and every
+      PROGRESS_TICK_S when nothing arrives. `activity` says what the model
+      is doing (`waiting` for its first token, `thinking`, `writing` reply
+      text, or `tool_call` while writing a call's arguments, with `tool`);
+      the `*_chars` counters are cumulative for this call;
+    - `tool_start` / `tool_tick` / `tool_end` — a tool runs (`tool`,
+      `call_id`, `tool_index` of `tool_count` in this step); `tool_end`
+      carries `duration_ms` and `error`.
+
+    `elapsed_ms` is time in the current phase (this provider call, this
+    tool); `turn_elapsed_ms` is time since the turn started."""
+
+    phase: str
+    iteration: int
+    max_iterations: int
+    elapsed_ms: int
+    turn_elapsed_ms: int
+    activity: str | None = None
+    tool: str | None = None
+    call_id: str | None = None
+    tool_index: int | None = None
+    tool_count: int | None = None
+    reasoning_chars: int | None = None
+    text_chars: int | None = None
+    tool_args_chars: int | None = None
+    duration_ms: int | None = None
+    error: bool | None = None
+    attempt: int | None = None
 
 
 @dataclass
@@ -434,7 +492,8 @@ class UserMessageInjected:
 
 
 ProviderEvent = Union[
-    TextDelta, ThinkingDelta, ToolCallEvent, AssistantTurnEnd, TurnUsageEvent
+    TextDelta, ThinkingDelta, StreamActivity, ToolCallEvent, AssistantTurnEnd,
+    TurnUsageEvent,
 ]
 RuntimeEvent = Union[
     TextDelta,
