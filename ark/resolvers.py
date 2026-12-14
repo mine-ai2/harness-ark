@@ -37,6 +37,39 @@ _BOT_BLOCK_HINTS = (
     "are you a robot",
 )
 
+# Interstitial challenge pages (opt-in: `tools.fetch_url.detect_challenges`).
+# Unlike _BOT_BLOCK_HINTS these are checked on ANY status, 200 included, so
+# they must be markers only a challenge page carries — never words an
+# ordinary article could contain ("cloudflare", "captcha").
+_CHALLENGE_MARKERS = (
+    ("cloudflare", "<title>just a moment...</title>"),
+    ("cloudflare", "<title>just a moment…</title>"),
+    ("cloudflare", "/cdn-cgi/challenge-platform/"),
+    ("cloudflare", "window._cf_chl_opt"),
+    ("cloudflare", "<title>attention required! | cloudflare</title>"),
+    ("datadome", "captcha-delivery.com"),
+    ("perimeterx", "px-captcha"),
+    ("sucuri", "<title>sucuri website firewall"),
+    ("ddos-guard", "<title>ddos-guard</title>"),
+)
+# Challenge pages are small; a page larger than this that happens to embed a
+# marker (an article quoting one) is real content.
+_CHALLENGE_MAX_SCAN = 64 * 1024
+
+# `tools.fetch_url.client_errors`: what a 4xx from the site becomes.
+CLIENT_ERRORS_CONTENT = "content"  # default: "HTTP 404\n\n<body>" as a result
+CLIENT_ERRORS_ERROR = "error"      # a failed fetch the agent cannot mistake
+
+_CLIENT_ERROR_TEXT = {
+    401: "the page needs a login this fetcher does not have",
+    402: "the page is behind a paywall",
+    403: "the site refuses this fetcher",
+    404: "nothing exists at this URL",
+    410: "the page was removed",
+    429: "the site is rate-limiting this fetcher",
+    451: "the page is unavailable for legal reasons",
+}
+
 
 @dataclass
 class FetchResult:
@@ -44,6 +77,9 @@ class FetchResult:
     content: str = ""              # body to show the agent (or terse error msg)
     status: int | None = None      # upstream HTTP status if applicable
     reason: str | None = None      # why ok=False, surfaced in chain diagnostics
+    # ok=False AND stop the chain: the answer is final (a 404 stays a 404
+    # behind a renderer), so later resolvers would only spend a call.
+    terminal: bool = False
 
 
 class Resolver(Protocol):
@@ -60,8 +96,21 @@ class Resolver(Protocol):
 class HttpxResolver:
     name = "httpx"
 
-    def __init__(self, max_bytes: int = DEFAULT_MAX_BYTES) -> None:
+    def __init__(
+        self,
+        max_bytes: int = DEFAULT_MAX_BYTES,
+        *,
+        detect_challenges: bool = False,
+        client_errors: str = CLIENT_ERRORS_CONTENT,
+    ) -> None:
+        if client_errors not in (CLIENT_ERRORS_CONTENT, CLIENT_ERRORS_ERROR):
+            raise ResolverConfigError(
+                f"fetch_url client_errors must be {CLIENT_ERRORS_CONTENT!r} or "
+                f"{CLIENT_ERRORS_ERROR!r}, not {client_errors!r}"
+            )
         self.max_bytes = max_bytes
+        self.detect_challenges = detect_challenges
+        self.client_errors = client_errors
 
     async def fetch(self, url: str, *, timeout: float) -> FetchResult:
         try:
@@ -75,6 +124,32 @@ class HttpxResolver:
             return FetchResult(ok=False, reason=f"httpx {type(e).__name__}: {e}")
 
         body_snippet = r.text[:1000] if r.text else ""
+
+        if self.detect_challenges:
+            vendor = detect_challenge(r.text or "", r.headers)
+            if vendor is not None:
+                # Not terminal: a renderer-backed resolver later in the chain
+                # sometimes passes the challenge. If none does, this message
+                # is what the agent sees (never the challenge HTML).
+                return FetchResult(
+                    ok=False,
+                    status=r.status_code,
+                    content=challenge_message(url, vendor),
+                    reason=f"bot challenge ({vendor}, HTTP {r.status_code})",
+                )
+
+        if 400 <= r.status_code < 500 and self.client_errors == CLIENT_ERRORS_ERROR:
+            bot_block = r.status_code == 403 and _looks_like_bot_block(body_snippet)
+            return FetchResult(
+                ok=False,
+                status=r.status_code,
+                content=client_error_message(url, r.status_code, r.headers, bot_block),
+                reason=f"HTTP {r.status_code}",
+                # A rate limit or a bot wall is about THIS fetcher: a
+                # renderer elsewhere may still get the page. Anything else is
+                # the site's real answer.
+                terminal=not (bot_block or r.status_code == 429),
+            )
 
         if 400 <= r.status_code < 500:
             # 4xx is usually a real "this page doesn't exist / you can't see it"
@@ -249,7 +324,11 @@ class ResolverConfigError(Exception):
 
 
 RESOLVERS: dict[str, ResolverFactory] = {
-    "httpx": lambda cfg: HttpxResolver(max_bytes=int(cfg.get("max_bytes", DEFAULT_MAX_BYTES))),
+    "httpx": lambda cfg: HttpxResolver(
+        max_bytes=int(cfg.get("max_bytes", DEFAULT_MAX_BYTES)),
+        detect_challenges=bool(cfg.get("detect_challenges", False)),
+        client_errors=str(cfg.get("client_errors") or CLIENT_ERRORS_CONTENT),
+    ),
     "jina": lambda cfg: JinaResolver(
         api_token=cfg.get("api_token"),
         max_bytes=int(cfg.get("max_bytes", DEFAULT_MAX_BYTES)),
@@ -266,8 +345,16 @@ def register_resolver(name: str, factory: ResolverFactory) -> None:
     RESOLVERS[name] = factory
 
 
+# `tools.fetch_url` keys that apply to every resolver entry as the lowest-
+# priority defaults (a resolver ignores the ones it does not use).
+CHAIN_DEFAULT_KEYS = ("detect_challenges", "client_errors")
+
+
 def build_chain(
-    spec: list | None, *, vendor_blocks: dict[str, dict[str, Any]] | None = None
+    spec: list | None,
+    *,
+    vendor_blocks: dict[str, dict[str, Any]] | None = None,
+    defaults: dict[str, Any] | None = None,
 ) -> list[Resolver]:
     """Parse a resolver_sequence config list into a list of Resolver instances.
 
@@ -280,12 +367,16 @@ def build_chain(
     This lets you type `"tools.tavily.api_key"` once and have both `search_web`
     (the search tool) and the `tavily` resolver pick it up.
 
+    `defaults` (the `CHAIN_DEFAULT_KEYS` of `tools.fetch_url`) sit under both:
+    entry config wins, then the vendor block, then these.
+
     Unknown providers raise `ResolverConfigError`. An empty/missing spec
     defaults to a single httpx resolver, matching v1's no-config behavior.
     """
 
+    defaults = {k: v for k, v in (defaults or {}).items() if k in CHAIN_DEFAULT_KEYS}
     if not spec:
-        return [HttpxResolver()]
+        return [RESOLVERS["httpx"](dict(defaults))]
     vendor_blocks = vendor_blocks or {}
     chain: list[Resolver] = []
     for entry in spec:
@@ -309,7 +400,7 @@ def build_chain(
             )
         # Merge vendor block as fallback (entry config wins on conflict).
         vendor = vendor_blocks.get(name) or {}
-        merged_cfg = {**vendor, **cfg}
+        merged_cfg = {**defaults, **vendor, **cfg}
         chain.append(factory(merged_cfg))
     return chain
 
@@ -328,6 +419,16 @@ async def fetch_with_chain(
         if result.ok:
             return result
         attempts.append(f"{resolver.name}: {result.reason or 'unknown'}")
+        if result.terminal:
+            # A final answer (404, 410, …): the agent sees the message, not a
+            # chain post-mortem, and no further resolver is called.
+            return FetchResult(
+                ok=False,
+                content=result.content,
+                status=result.status,
+                reason="; ".join(attempts),
+                terminal=True,
+            )
     summary = "; ".join(attempts)
     content = (last.content if last else "") + f"\n\n[all resolvers failed: {summary}]"
     return FetchResult(
@@ -356,3 +457,45 @@ def _html_to_text(html: str) -> str:
 def _looks_like_bot_block(body: str) -> bool:
     low = body.lower()
     return any(p in low for p in _BOT_BLOCK_HINTS)
+
+
+def detect_challenge(body: str, headers: Any = None) -> str | None:
+    """The bot-wall vendor when `body`/`headers` are an interstitial
+    challenge page (Cloudflare "Just a moment...", DataDome, …), else None.
+    Status-independent: Cloudflare serves its managed challenge with 403 or
+    503 and some fronts with 200."""
+
+    if headers is not None:
+        mitigated = (headers.get("cf-mitigated") or "").lower()
+        if mitigated == "challenge":
+            return "cloudflare"
+    if not body or len(body) > _CHALLENGE_MAX_SCAN:
+        return None
+    low = body.lower()
+    for vendor, marker in _CHALLENGE_MARKERS:
+        if marker in low:
+            return vendor
+    return None
+
+
+def challenge_message(url: str, vendor: str) -> str:
+    return (
+        f"blocked by a bot challenge ({vendor}) at {url}: the site shows an "
+        "interstitial check page instead of the content. Do not retry this "
+        "URL — use another source (a different site, an official API, or "
+        "ask the user for the document)."
+    )
+
+
+def client_error_message(url: str, status: int, headers: Any = None, bot_block: bool = False) -> str:
+    if bot_block:
+        return challenge_message(url, "bot wall") + f" (HTTP {status})"
+    what = _CLIENT_ERROR_TEXT.get(status, "the site refused the request")
+    msg = f"HTTP {status} from {url}: {what}."
+    if status == 429:
+        retry_after = (headers.get("retry-after") if headers is not None else None) or ""
+        hint = f" (it asked to wait {retry_after.strip()}s)" if retry_after.strip() else ""
+        return msg + f"{hint} Do not retry right away — use another source."
+    if status in (404, 410):
+        return msg + " Check the URL (search for the current page) instead of retrying it."
+    return msg + " Do not retry this URL — use another source."

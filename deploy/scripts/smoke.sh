@@ -9,6 +9,9 @@
 # Checks:
 #   1. https://<domain>/health returns {"ok": true, ...} with a valid cert
 #      (extra keys such as "features" are allowed).
+#   1b. https://<domain>/tools/readiness (bearer) reports every agent's
+#      always_loaded_skills as loaded (an older build without the
+#      `skills` entry passes).
 #   2. wss://<domain>/events rejects an unauthenticated connect.
 #   3. wss://<domain>/events accepts the bearer token and answers an
 #      application-level round-trip (the server sends nothing on connect,
@@ -58,6 +61,50 @@ import json, sys
 assert json.loads(sys.argv[1]).get("ok") is True
 PY
 ok "https://$DOMAIN/health returns {\"ok\": true} with valid TLS"
+
+# --- 1b. Tool readiness (authenticated; skill gate) --------------------------
+
+# The secret goes from the environment straight into python's request, never
+# into argv. A 404 is an older build (no /tools/readiness): the gate passes.
+readiness="$(SMOKE_URL="https://$DOMAIN/tools/readiness" python3 <<'PY'
+import os
+import sys
+import urllib.error
+import urllib.request
+
+req = urllib.request.Request(
+    os.environ["SMOKE_URL"],
+    headers={"Authorization": f"Bearer {os.environ['ARK_AUTH_SECRET']}"},
+)
+try:
+    with urllib.request.urlopen(req, timeout=10) as r:
+        sys.stdout.write(r.read().decode())
+except urllib.error.HTTPError as e:
+    if e.code != 404:
+        sys.exit(f"HTTP {e.code}")
+    sys.stdout.write("{}")
+PY
+)" || die "GET https://$DOMAIN/tools/readiness failed"
+python3 - "$readiness" <<'PY' || die "an always-loaded skill did not load (see above)"
+import json, sys
+# Skill gate (hardening: a skill that fails to import is only printed to
+# stderr at startup, so /health stays green while the model would meet
+# "unknown tool"). Fails only when an agent's always_loaded_skills entry is missing;
+# other import failures are reported. An older build without `skills`
+# passes. Pinned by tests/test_skill_health.py.
+body = json.loads(sys.argv[1] or "{}")
+skills = body.get("skills")
+if skills is None:
+    print("readiness has no 'skills' entry (older build): skill gate skipped")
+    sys.exit(0)
+for f in skills.get("failed") or []:
+    print(f"skill failed to import: {f.get('scope')}/{f.get('name')}: {f.get('error')}", file=sys.stderr)
+missing = skills.get("missing_always_loaded") or []
+for m in missing:
+    print(f"agent {m.get('agent')}: always-loaded skill {m.get('skill')!r} is unavailable ({m.get('reason')})", file=sys.stderr)
+sys.exit(1 if missing else 0)
+PY
+ok "always-loaded skills loaded (/tools/readiness)"
 
 # --- 2 + 3 (+ soak). WebSocket checks ----------------------------------------
 

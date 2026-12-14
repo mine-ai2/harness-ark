@@ -88,18 +88,57 @@ systemctl restart ark
 
 # --- Phase 5: health gate ----------------------------------------------------
 
+healthy=0
 for ((i = 0; i < HEALTH_TIMEOUT_SECONDS; i++)); do
     # Restart=on-failure + start-rate limiting land a bad start in `failed`
     # state — bail immediately instead of waiting out the timeout.
     systemctl is-active --quiet ark || break
     if curl -fsS --max-time 2 "http://$ARK_HOST:$ARK_PORT/health" > /dev/null; then
-        echo "deploy-remote.sh: deploy OK — /health is green"
-        exit 0
+        healthy=1
+        break
     fi
     sleep 1
 done
 
-echo "deploy-remote.sh: error: health gate failed" >&2
-systemctl status ark --no-pager >&2 || true
+if ((!healthy)); then
+    echo "deploy-remote.sh: error: health gate failed" >&2
+    systemctl status ark --no-pager >&2 || true
+    journalctl -u ark -n 50 --no-pager >&2 || true
+    exit 1
+fi
+
+# --- Phase 6: skill gate -----------------------------------------------------
+
+# An always-loaded skill that failed to import leaves a green /health and a
+# model that meets "unknown tool: ..." mid-turn. The bearer header travels on
+# stdin (`-H @-`), never in argv.
+if readiness="$(curl -fsS --max-time 5 -H @- \
+        "http://$ARK_HOST:$ARK_PORT/tools/readiness" \
+        <<< "Authorization: Bearer $ARK_AUTH_SECRET")" \
+    && python3 - "$readiness" <<'PY'
+import json, sys
+# Skill gate (hardening: a skill that fails to import is only printed to
+# stderr at startup, so /health stays green while the model would meet
+# "unknown tool"). Fails only when an agent's always_loaded_skills entry is missing;
+# other import failures are reported. An older build without `skills`
+# passes. Pinned by tests/test_skill_health.py.
+body = json.loads(sys.argv[1] or "{}")
+skills = body.get("skills")
+if skills is None:
+    print("readiness has no 'skills' entry (older build): skill gate skipped")
+    sys.exit(0)
+for f in skills.get("failed") or []:
+    print(f"skill failed to import: {f.get('scope')}/{f.get('name')}: {f.get('error')}", file=sys.stderr)
+missing = skills.get("missing_always_loaded") or []
+for m in missing:
+    print(f"agent {m.get('agent')}: always-loaded skill {m.get('skill')!r} is unavailable ({m.get('reason')})", file=sys.stderr)
+sys.exit(1 if missing else 0)
+PY
+then
+    echo "deploy-remote.sh: deploy OK — /health is green, always-loaded skills loaded"
+    exit 0
+fi
+
+echo "deploy-remote.sh: error: skill gate failed (GET /tools/readiness)" >&2
 journalctl -u ark -n 50 --no-pager >&2 || true
 exit 1

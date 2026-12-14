@@ -246,6 +246,13 @@ echoing any key: `{"search_web": {"configured": true, "provider": "tavily"}}`.
 `configured` is true when the selected `tools.search_web.provider`'s vendor
 block has a non-empty `api_key` (see [config.md](config.md)).
 
+It also carries `skills`: `{"ok", "loaded": [{name, tools}], "failed":
+[{name, scope, error}], "missing_always_loaded": [{agent, skill, reason}]}`.
+A skill file that fails to import is otherwise only printed to stderr at
+startup while `/health` stays green; `ok` is false when any agent's
+`always_loaded_skills` entry is missing (not found, failed to import, or
+defines no tools).
+
 ## Troubleshooting
 
 - **`no config at /root/.ark/config.json`** — `ARK_HOME` isn't pointing at

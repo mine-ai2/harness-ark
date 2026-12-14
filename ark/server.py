@@ -162,7 +162,13 @@ def create_app(config: Config) -> FastAPI:
         # deploy-time config they need, so an operator console can show it
         # without spending a real call. Booleans and provider names only —
         # never a key. Additive: clients treat a 404 as "older build".
-        return {"search_web": tools.search_web_readiness(config.tools)}
+        # `skills`: what loaded, what failed to import, and any agent's
+        # always_loaded_skills entry that is missing (`ok: false`) — the
+        # deploy health gate and smoke fail on it.
+        return {
+            "search_web": tools.search_web_readiness(config.tools),
+            "skills": skills.health(config.agents),
+        }
 
     @app.get("/agents/{name}/crons/{cron_id}/sessions")
     def list_cron_fires(name: str, cron_id: str, limit: int = 20):
@@ -1291,6 +1297,14 @@ HEALTH_FEATURES: tuple[str, ...] = (
     # Ephemeral `progress` frames while a turn runs (mine-capstone#1426):
     # model/tool start·tick·end, step i/N, activity and output counters.
     "progress",
+    # Web tools + skill health (mine-capstone 2026-12 Talos review): fetch_url
+    # detects bot-challenge pages and can fail 4xx (tools.fetch_url.
+    # detect_challenges / client_errors); search_web spaces, retries 429s,
+    # caches and names a used-up quota (tools.search_web.*); /tools/readiness
+    # reports `skills` (loaded / failed / missing always-loaded).
+    "fetch_challenge_detect",
+    "search_backoff",
+    "skill_health",
 )
 
 

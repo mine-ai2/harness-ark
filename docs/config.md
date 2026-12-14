@@ -160,6 +160,15 @@ Powers the built-in `search_web` tool.
 | Field | Type | Required | Notes |
 |---|---|---|---|
 | `provider` | string | no | `"brave"` (default) or `"tavily"`. Determines which backend handles the query. `search_web` remains in the tool manifest regardless; calling it without the corresponding vendor's API key configured returns an error so the agent knows what to ask for. |
+| `min_interval_seconds` | number | no | Process-wide spacing between provider calls, e.g. `1.1` for Brave's free plan (1 request/s). Default `0` (off). |
+| `max_retries` | integer | no | How many times an HTTP 429 *rate limit* is retried, honouring `Retry-After` (else the first `X-RateLimit-Reset` value). A used-up plan quota is never retried. Default `0`. |
+| `max_retry_wait_seconds` | number | no | The longest `Retry-After` honoured; a longer one fails at once. Default `10`. |
+| `cache_ttl_seconds` | number | no | Answer an identical search (same provider, query ignoring case and spacing, and count) from memory for this long. Errors are never cached. Default `0` (off). |
+
+A used-up quota (Brave: the monthly window of `X-RateLimit-Remaining` is `0`,
+or the error body's `quota_current` reaches `quota_limit`; Tavily: HTTP
+432/433) fails with a message that tells the agent not to call `search_web`
+again in the session, whatever the fields above say.
 
 ### `tools.fetch_url`
 
@@ -170,6 +179,11 @@ when this section is missing or empty: a single `httpx` resolver.
 | Field | Type | Required | Notes |
 |---|---|---|---|
 | `resolver_sequence` | list | no | Ordered chain of resolvers. Each entry is either a string (the resolver name) or an object `{provider: <name>, ...}` with provider-specific config. Defaults to `["httpx"]`. |
+| `detect_challenges` | bool | no | Recognise bot-challenge interstitials (Cloudflare "Just a moment...", `cf-mitigated: challenge`, DataDome, PerimeterX, Sucuri, DDoS-Guard) on **any** status, 200 included. The resolver fails with "blocked by a bot challenge … do not retry this URL" instead of returning the challenge page as content; the chain still falls through to a renderer. Default `false`. |
+| `client_errors` | string | no | `"content"` (default): a 4xx comes back as a result `HTTP 404\n\n<body>`. `"error"`: a 4xx is a failed fetch with a one-line reason; a 404/410/401/403 stops the chain (it is the site's answer), a 429 or bot-wall 403 falls through. |
+
+`detect_challenges` and `client_errors` are defaults for every resolver entry
+(an entry's own value wins); today only `httpx` reads them.
 
 **Built-in resolvers**:
 
@@ -196,8 +210,10 @@ entry config wins if both are set.
 |---|---|
 | Network error / timeout / DNS failure | yes |
 | HTTP 5xx from the upstream | yes |
-| HTTP 4xx (404, 403, etc.) | no — usually a real "this page doesn't exist / you can't see it" answer that the next resolver won't change |
+| HTTP 4xx (404, 403, etc.) | no — usually a real "this page doesn't exist / you can't see it" answer that the next resolver won't change (with `client_errors: "error"` it is a failed fetch, not content) |
 | HTTP 403 with a Cloudflare / bot-block signature in the body | yes — renderers often get past these |
+| HTTP 429 with `client_errors: "error"` | yes — the limit is on this fetcher |
+| A challenge page on any status, with `detect_challenges: true` | yes — and if no resolver gets past it, the agent gets the "blocked by a bot challenge" message |
 | HTTP 200 but extracted text is tiny relative to raw HTML size (SPA-shell heuristic, `httpx` only) | yes |
 | HTTP 200 with substantive extracted content | no — stop, return it |
 
