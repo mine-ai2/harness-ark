@@ -4,6 +4,7 @@ from ark.provider import to_anthropic_messages, to_anthropic_tool, translate_str
 from ark.types import (
     AssistantText,
     AssistantTurnEnd,
+    StreamActivity,
     TextDelta,
     ThinkingDelta,
     ToolCall,
@@ -162,6 +163,10 @@ def test_translate_text_and_tool_call():
     assert out == [
         TextDelta(text="Hi"),
         TextDelta(text=" there"),
+        # mine-capstone#1426: the call is visible while it is being written.
+        StreamActivity(kind="tool_args", chars=0, tool="read_file"),
+        StreamActivity(kind="tool_args", chars=8, tool="read_file"),
+        StreamActivity(kind="tool_args", chars=9, tool="read_file"),
         ToolCallEvent(id="abc", name="read_file", input={"path": "x.txt"}),
         AssistantTurnEnd(text="Hi there", stop_reason="tool_use"),
     ]
@@ -195,6 +200,7 @@ def test_translate_handles_empty_tool_input():
     ]
     out = _drop_usage(list(translate_stream(events)))
     assert out == [
+        StreamActivity(kind="tool_args", chars=0, tool="n"),
         ToolCallEvent(id="t", name="n", input={}),
         AssistantTurnEnd(text="", stop_reason="tool_use"),
     ]

@@ -1288,6 +1288,9 @@ HEALTH_FEATURES: tuple[str, ...] = (
     # `client_message_id` stored on UserText rows (the anchor they take).
     "rewind",
     "fork",
+    # Ephemeral `progress` frames while a turn runs (mine-capstone#1426):
+    # model/tool start·tick·end, step i/N, activity and output counters.
+    "progress",
 )
 
 

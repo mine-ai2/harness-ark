@@ -10,7 +10,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Callable
 
 from dataclasses import asdict, is_dataclass
 
@@ -28,6 +28,7 @@ from .types import (
     DateMarker,
     DateMarkerEvent,
     Message,
+    ProgressEvent,
     Project,
     ProjectAssignmentChanged,
     RunEnd,
@@ -36,6 +37,7 @@ from .types import (
     RuntimeEvent,
     SharedFile,
     SessionContext,
+    StreamActivity,
     TextDelta,
     ThinkingDelta,
     ToolCall,
@@ -1187,6 +1189,141 @@ TRUNCATED_TOOL_CALL_MESSAGE = (
     "shorter text per call)."
 )
 
+
+# ---------------------------------------------------------------------------
+# Turn progress (mine-capstone#1426)
+# ---------------------------------------------------------------------------
+
+# A provider call with no stream chunk for this long still gets a
+# `model_tick`; a running tool gets a `tool_tick` at the same cadence. These
+# prove liveness — a client runs its own clock between frames.
+PROGRESS_TICK_S = 5.0
+# While output does arrive, `model_tick` frames go out at most this often.
+PROGRESS_MIN_INTERVAL_S = 2.0
+
+ProgressCallback = Callable[[ProgressEvent], None]
+
+# Yielded by _paced when the stream stayed quiet for a whole tick.
+_TICK = object()
+_STREAM_END = object()
+
+
+class _StreamFailure:
+    """An exception the pump task caught, carried to the consumer."""
+
+    __slots__ = ("exc",)
+
+    def __init__(self, exc: Exception) -> None:
+        self.exc = exc
+
+
+async def _paced(stream: AsyncIterator[Any], interval: float) -> AsyncIterator[Any]:
+    """`stream`'s items, plus `_TICK` whenever `interval` seconds pass with none.
+
+    The stream runs to completion inside ONE pump task, so an SDK's
+    `async with` blocks and cancel scopes open and close in the same task.
+    An exception it raises is re-raised here unchanged, so the caller's
+    retry/classify path sees exactly what it saw before. Closing this
+    generator (normal end, error, stop) cancels the pump and lets the
+    stream unwind."""
+    queue: asyncio.Queue = asyncio.Queue()
+
+    async def pump() -> None:
+        try:
+            async for item in stream:
+                queue.put_nowait(item)
+        except Exception as exc:  # noqa: BLE001 — handed to the consumer
+            queue.put_nowait(_StreamFailure(exc))
+        else:
+            queue.put_nowait(_STREAM_END)
+
+    task = asyncio.ensure_future(pump())
+    try:
+        while True:
+            try:
+                item = await asyncio.wait_for(queue.get(), timeout=interval)
+            except asyncio.TimeoutError:
+                yield _TICK
+                continue
+            if item is _STREAM_END:
+                return
+            if isinstance(item, _StreamFailure):
+                raise item.exc
+            yield item
+    finally:
+        if not task.done():
+            task.cancel()
+            # Let the stream close its connection, but never hang a stop on
+            # a stuck SDK.
+            await asyncio.wait({task}, timeout=5.0)
+
+
+async def _await_with_ticks(
+    coro: Any, interval: float, on_tick: Callable[[], None]
+) -> Any:
+    """Await `coro` in its own task, calling `on_tick` every `interval`
+    seconds until it finishes. Cancelling the caller (a `stop`) cancels it,
+    exactly as awaiting it directly would."""
+    task = asyncio.ensure_future(coro)
+    try:
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=interval)
+            if done:
+                return task.result()
+            on_tick()
+    finally:
+        if not task.done():
+            task.cancel()
+
+
+class _ModelCallProgress:
+    """Cumulative counters for one provider call, folded into `model_*`
+    progress frames."""
+
+    def __init__(self) -> None:
+        self.started = time.monotonic()
+        self.sent = self.started
+        self.reasoning_chars = 0
+        self.text_chars = 0
+        self.tool_args_chars = 0
+        self.tool: str | None = None
+        self.activity = "waiting"
+        self.dirty = False
+
+    def note(self, evt: Any) -> None:
+        if isinstance(evt, TextDelta):
+            self.text_chars += len(evt.text)
+            self.activity = "writing"
+        elif isinstance(evt, ThinkingDelta):
+            self.reasoning_chars += len(evt.text)
+            self.activity = "thinking"
+        elif isinstance(evt, StreamActivity):
+            if evt.kind == "reasoning":
+                self.reasoning_chars += evt.chars
+                self.activity = "thinking"
+            elif evt.kind == "tool_args":
+                self.tool_args_chars += evt.chars
+                self.tool = evt.tool or self.tool
+                self.activity = "tool_call"
+            else:
+                return
+        elif isinstance(evt, ToolCallEvent):
+            # Providers that deliver a call whole, with no argument stream.
+            self.tool = evt.name or self.tool
+            self.activity = "tool_call"
+        else:
+            return
+        self.dirty = True
+
+    def fields(self) -> dict[str, Any]:
+        return {
+            "activity": self.activity,
+            "tool": self.tool if self.activity == "tool_call" else None,
+            "reasoning_chars": self.reasoning_chars,
+            "text_chars": self.text_chars,
+            "tool_args_chars": self.tool_args_chars,
+        }
+
 # Advisory per-session effort presets (mine-capstone#557/#568): clients may
 # put `effort: "medium" | "high"` in session-create metadata. `medium` IS
 # the baseline (listed so the accepted vocabulary is explicit); `high` buys
@@ -1257,6 +1394,7 @@ async def run_user_turn(
     client_timezone: str | None = None,
     speed: str | None = None,
     client_message_id: str | None = None,
+    progress: ProgressCallback | None = None,
 ) -> AsyncIterator[RuntimeEvent]:
     """Persist the user message, then drive the model → tools → model loop.
 
@@ -1279,6 +1417,11 @@ async def run_user_turn(
     `client_message_id` is the client's id for this user message (the
     `user_message` command's field); it is stored on the `UserText` row so
     the client can later name this turn to `rewind` or `fork`.
+
+    `progress`, when given, receives a `ProgressEvent` whenever a provider
+    call or tool starts, ticks or ends (mine-capstone#1426) — a side
+    channel, so the yielded event sequence is the same with or without it.
+    A callback that raises is logged and ignored.
     """
 
     # Late-bound default: resolve the module attribute at call time so tests
@@ -1367,6 +1510,32 @@ async def run_user_turn(
     project = session_project(conn, session_id)
 
     last_stop_reason: str | None = None
+    turn_started = time.monotonic()
+
+    def _progress(phase: str, step: int, started: float, **fields: Any) -> None:
+        if progress is None:
+            return
+        now = time.monotonic()
+        try:
+            progress(
+                ProgressEvent(
+                    phase=phase,
+                    iteration=step,
+                    max_iterations=max_iterations,
+                    elapsed_ms=int((now - started) * 1000),
+                    turn_elapsed_ms=int((now - turn_started) * 1000),
+                    **fields,
+                )
+            )
+        except Exception:  # noqa: BLE001 — a liveness frame never ends a turn
+            _log_error_traceback(
+                f"[runtime] progress callback failed in session {session_id}:"
+            )
+
+    def _model_tick(step: int, call: _ModelCallProgress) -> None:
+        call.sent = time.monotonic()
+        call.dirty = False
+        _progress("model_tick", step, call.started, **call.fields())
 
     def _llm_request() -> tuple[list[Message], str]:
         """(messages, system prompt) for the next provider call, rebuilt from
@@ -1438,20 +1607,44 @@ async def run_user_turn(
         attempt = 0
         emitted_any = False
         text_saved = False
+        step = iteration + 1
+        call = _ModelCallProgress()
+        _progress("model_start", step, call.started)
         while True:
+            events = None
             try:
-                async for evt in provider.stream_turn(
-                    model=model,
-                    system=system,
-                    messages=turn_messages,
-                    tools=active,
-                    # Per-response output cap the provider gets on THIS call
-                    # (SDK-level `max_tokens` kwarg). Distinct from `max_tokens`
-                    # on run_user_turn (whole-turn token budget).
-                    max_tokens=max_output_tokens,
-                    prompt_caching=agent.prompt_caching,
-                    speed_options=speed_options,
-                ):
+                # Paced (mine-capstone#1426): a quiet stream still yields a
+                # _TICK every PROGRESS_TICK_S, so a long think or a long
+                # tool-call write is visible as progress.
+                events = _paced(
+                    provider.stream_turn(
+                        model=model,
+                        system=system,
+                        messages=turn_messages,
+                        tools=active,
+                        # Per-response output cap the provider gets on THIS
+                        # call (SDK-level `max_tokens` kwarg). Distinct from
+                        # `max_tokens` on run_user_turn (whole-turn budget).
+                        max_tokens=max_output_tokens,
+                        prompt_caching=agent.prompt_caching,
+                        speed_options=speed_options,
+                    ),
+                    PROGRESS_TICK_S,
+                )
+                async for evt in events:
+                    if evt is _TICK:
+                        _model_tick(step, call)
+                        continue
+                    call.note(evt)
+                    if (
+                        call.dirty
+                        and time.monotonic() - call.sent >= PROGRESS_MIN_INTERVAL_S
+                    ):
+                        _model_tick(step, call)
+                    if isinstance(evt, StreamActivity):
+                        # Not client-visible output: never yielded, and it
+                        # must not block the retry below.
+                        continue
                     emitted_any = True
                     if isinstance(evt, TextDelta):
                         turn_text += evt.text
@@ -1534,6 +1727,8 @@ async def run_user_turn(
                     # instead of surfacing an error. Never retried once output
                     # has streamed — a replayed stream would double-emit to
                     # the client.
+                    call = _ModelCallProgress()
+                    _progress("model_start", step, call.started, attempt=attempt + 1)
                     await asyncio.sleep(RATE_LIMIT_BACKOFF_SECONDS[attempt])
                     attempt += 1
                     continue
@@ -1585,6 +1780,8 @@ async def run_user_turn(
                             # Retry this same iteration with the compacted
                             # history.
                             turn_messages, system = _llm_request()
+                            call = _ModelCallProgress()
+                            _progress("model_start", step, call.started)
                             continue
                 if turn_text and not text_saved:
                     # Mid-stream failure: the client already rendered this
@@ -1607,6 +1804,9 @@ async def run_user_turn(
                     max_iterations=max_iterations,
                 )
                 return
+            finally:
+                if events is not None:
+                    await events.aclose()
 
         if not pending_tool_calls:
             yield RunEnd(
@@ -1631,7 +1831,7 @@ async def run_user_turn(
             loaded_skills=skills_for_session,
             metadata=session_metadata(conn, session_id),
         )
-        for tc in pending_tool_calls:
+        for index, tc in enumerate(pending_tool_calls, start=1):
             # Clear any stale attachments before dispatch; the tool may append
             # fresh entries via `current_context().pending_attachments` (see
             # the view_media built-in). We drain after execute returns.
@@ -1642,8 +1842,28 @@ async def run_user_turn(
                 # retries the same oversized call, burning iterations — say
                 # what happened instead, and never execute.
                 output, is_error = TRUNCATED_TOOL_CALL_MESSAGE, True
-            else:
+            elif progress is None:
                 output, is_error = await tools.execute(tc.name, tc.input, ctx=ctx)
+            else:
+                tool_started = time.monotonic()
+                tool_fields = {
+                    "tool": tc.name,
+                    "call_id": tc.id,
+                    "tool_index": index,
+                    "tool_count": len(pending_tool_calls),
+                }
+                _progress("tool_start", step, tool_started, **tool_fields)
+                output, is_error = await _await_with_ticks(
+                    tools.execute(tc.name, tc.input, ctx=ctx),
+                    PROGRESS_TICK_S,
+                    lambda: _progress("tool_tick", step, tool_started, **tool_fields),
+                )
+                _progress(
+                    "tool_end", step, tool_started,
+                    duration_ms=int((time.monotonic() - tool_started) * 1000),
+                    error=bool(is_error),
+                    **tool_fields,
+                )
             attachments = list(ctx.pending_attachments or [])
             ctx.pending_attachments = []
             result_id = append_message(
@@ -1887,6 +2107,13 @@ def event_to_wire(evt: RuntimeEvent | Message) -> dict:
         if evt.max_iterations is not None:
             wire["max_iterations"] = evt.max_iterations
         return wire
+    if isinstance(evt, ProgressEvent):
+        # Ephemeral (mine-capstone#1426): no event_id; unset fields omitted.
+        progress_wire: dict = {"type": "progress"}
+        for key, value in asdict(evt).items():
+            if value is not None:
+                progress_wire[key] = value
+        return progress_wire
     if isinstance(evt, UserMessageInjected):
         out = {
             "type": "user_message_injected",
@@ -1933,6 +2160,13 @@ async def run_and_publish(
     task = asyncio.current_task()
     if task is not None:
         _active_turns[session_id] = task
+
+    def publish_progress(evt: ProgressEvent) -> None:
+        frame = event_to_wire(evt)
+        frame["session_id"] = session_id
+        frame["agent_name"] = agent.name
+        broker.publish(session_id, frame)
+
     try:
         async for evt in run_user_turn(
             conn=conn,
@@ -1944,6 +2178,7 @@ async def run_and_publish(
             client_timezone=client_timezone,
             speed=speed,
             client_message_id=client_message_id,
+            progress=publish_progress,
         ):
             wire = event_to_wire(evt)
             wire["session_id"] = session_id

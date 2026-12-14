@@ -24,6 +24,7 @@ from .types import (
     Message,
     ProviderEvent,
     SharedFile,
+    StreamActivity,
     TextDelta,
     ThinkingDelta,
     ToolCall,
@@ -427,6 +428,7 @@ def _translate(event: Any, state: _State, model: str = "") -> Iterable[ProviderE
             state.tool_id = getattr(cb, "id", None)
             state.tool_name = getattr(cb, "name", None)
             state.tool_json = ""
+            yield StreamActivity(kind="tool_args", chars=0, tool=state.tool_name)
     elif et == "content_block_delta":
         delta = getattr(event, "delta", None)
         if delta is None:
@@ -442,7 +444,12 @@ def _translate(event: Any, state: _State, model: str = "") -> Iterable[ProviderE
             if text:
                 yield ThinkingDelta(text=text)
         elif dt == "input_json_delta":
-            state.tool_json += getattr(delta, "partial_json", "")
+            partial = getattr(delta, "partial_json", "")
+            state.tool_json += partial
+            if partial:
+                yield StreamActivity(
+                    kind="tool_args", chars=len(partial), tool=state.tool_name
+                )
         # signature_delta and unknowns: ignore
     elif et == "content_block_stop":
         if state.block_type == "tool_use" and state.tool_id is not None:
@@ -838,6 +845,16 @@ async def _translate_openai_stream(stream, model: str = "") -> AsyncIterator[Pro
             continue
         choice = chunk.choices[0]
         delta = choice.delta
+        # Reasoning models on OpenAI-compatible APIs stream their thinking
+        # as a non-standard field — `reasoning` (OpenRouter) or
+        # `reasoning_content` (DeepSeek/Moonshot direct). Never surfaced as
+        # text; reported as activity so a long think is visible as progress
+        # (mine-capstone#1426).
+        reasoning = getattr(delta, "reasoning", None) or getattr(
+            delta, "reasoning_content", None
+        )
+        if isinstance(reasoning, str) and reasoning:
+            yield StreamActivity(kind="reasoning", chars=len(reasoning))
         if delta.content:
             text_buf += delta.content
             yield TextDelta(text=delta.content)
@@ -847,11 +864,18 @@ async def _translate_openai_stream(stream, model: str = "") -> AsyncIterator[Pro
                 slot = tool_calls.setdefault(idx, {"id": None, "name": None, "args": ""})
                 if tc.id:
                     slot["id"] = tc.id
+                chunk_chars = 0
                 if tc.function:
                     if tc.function.name:
                         slot["name"] = tc.function.name
                     if tc.function.arguments:
                         slot["args"] += tc.function.arguments
+                        chunk_chars = len(tc.function.arguments)
+                # The call is only emitted at end-of-stream; until then this
+                # is the one sign that the model is writing it (and which).
+                yield StreamActivity(
+                    kind="tool_args", chars=chunk_chars, tool=slot["name"]
+                )
         if choice.finish_reason:
             stop_reason = choice.finish_reason
 

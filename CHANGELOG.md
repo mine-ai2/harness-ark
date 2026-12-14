@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased — turn progress frames (mine-capstone#1426)
+
+- **`progress` wire frames** while a turn runs: `model_start` (and a retry
+  with `attempt`, sent before the back-off wait), `model_tick` (every 5 s
+  when the stream is quiet, at most every 2 s while output arrives, with
+  `activity` = `waiting` / `thinking` / `writing` / `tool_call` and
+  cumulative character counters), `tool_start` / `tool_tick` / `tool_end`
+  (tool name, `tool_index` of `tool_count`, `duration_ms`, `error`). Every
+  frame carries `iteration`, `max_iterations`, `elapsed_ms` and
+  `turn_elapsed_ms`. Ephemeral: never persisted, no `event_id`.
+  `/health` adds `progress` to `features`.
+- **Reasoning on OpenAI-compatible providers** (`delta.reasoning` /
+  `delta.reasoning_content`, e.g. Kimi via OpenRouter) and **tool-call
+  arguments still being written** surface as a new provider event,
+  `StreamActivity`, that only feeds the counters: never shown as text, and
+  never counted as streamed output, so a failure after reasoning alone is
+  still retried.
+- The provider stream now runs in its own pump task (so a quiet stream can
+  tick) and tools run as a task polled every 5 s; `stop` still cancels both.
+  `run_user_turn` takes an optional `progress` callback; the yielded event
+  sequence is unchanged.
+
 ## Unreleased — session fork + rewind
 
 - **`UserText.client_message_id`.** The `client_message_id` a client sends

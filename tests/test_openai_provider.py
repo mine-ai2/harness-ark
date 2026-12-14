@@ -8,6 +8,7 @@ from ark.provider import _translate_openai_stream, to_openai_messages, to_openai
 from ark.types import (
     AssistantText,
     AssistantTurnEnd,
+    StreamActivity,
     TextDelta,
     ToolCall,
     ToolCallEvent,
@@ -192,6 +193,10 @@ async def test_translate_text_and_tool_call_stream():
     assert out_no_usage == [
         TextDelta(text="Hi"),
         TextDelta(text=" there"),
+        # mine-capstone#1426: argument chunks surface as activity (the name
+        # rides along once known) — the call itself still lands at the end.
+        StreamActivity(kind="tool_args", chars=8, tool="read_file"),
+        StreamActivity(kind="tool_args", chars=9, tool="read_file"),
         ToolCallEvent(id="call_1", name="read_file", input={"path": "a.txt"}),
         AssistantTurnEnd(text="Hi there", stop_reason="tool_calls"),
     ]
