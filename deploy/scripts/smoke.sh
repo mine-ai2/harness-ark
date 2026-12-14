@@ -20,6 +20,9 @@
 #   4. With --soak N: holds the authenticated socket open N seconds, then
 #      repeats the round-trip (acceptance: --soak 330 for the >5 min
 #      criterion; not run in CI).
+#   5. https://<domain>/tools/readiness (bearer) reports the run_command
+#      toolchain complete when one is configured, and whether view_media
+#      renders PDF pages.
 #
 # Usage: ARK_AUTH_SECRET=... smoke.sh <domain> [--soak <seconds>]
 # The secret is taken from the environment only — never pass it as an
@@ -188,5 +191,54 @@ async def main():
 
 asyncio.run(main())
 PY
+
+# --- 5. run_command toolchain + view_media PDF pages (authenticated) ---------
+
+# The secret goes from the environment straight into python's request, never
+# into argv. A 404 (older build) reads as "no report".
+tool_report="$(SMOKE_URL="https://$DOMAIN/tools/readiness" python3 <<'PY'
+import os
+import sys
+import urllib.error
+import urllib.request
+
+req = urllib.request.Request(
+    os.environ["SMOKE_URL"],
+    headers={"Authorization": f"Bearer {os.environ['ARK_AUTH_SECRET']}"},
+)
+try:
+    with urllib.request.urlopen(req, timeout=30) as r:
+        sys.stdout.write(r.read().decode())
+except urllib.error.HTTPError as e:
+    if e.code != 404:
+        sys.exit(f"HTTP {e.code}")
+    sys.stdout.write("{}")
+PY
+)" || die "GET https://$DOMAIN/tools/readiness failed"
+python3 - "$tool_report" <<'PY' || die "the run_command toolchain is incomplete (see above)"
+import json, sys
+# Toolchain gate (2026-12 Talos review: the host had no pip, unzip or TeX).
+# Fails when /tools/readiness reports `toolchain.ok: false` — install.sh
+# installs these in the same deploy, so a gap means it broke. No `toolchain`
+# entry (older build, or not configured) passes. Pinned by
+# tests/test_toolchain.py.
+body = json.loads(sys.argv[1] or "{}")
+pdf = (body.get("view_media") or {}).get("pdf")
+if pdf is not None:
+    print(f"smoke.sh: info: view_media PDF pages {'on' if pdf else 'off'}")
+tc = body.get("toolchain")
+if tc is None:
+    print("smoke.sh: info: no toolchain report: toolchain check skipped")
+    sys.exit(0)
+gaps = [c for c, ok in (tc.get("commands") or {}).items() if not ok]
+py = tc.get("python") or {}
+gaps += [f"python:{m}" for m, ok in (py.get("modules") or {}).items() if not ok]
+if py.get("error"):
+    print(f"python3 probe: {py['error']}", file=sys.stderr)
+if gaps or tc.get("ok") is False:
+    print(f"run_command toolchain missing: {', '.join(gaps) or '?'}", file=sys.stderr)
+    sys.exit(1)
+PY
+ok "run_command toolchain present (/tools/readiness)"
 
 ok "all checks passed for $DOMAIN"

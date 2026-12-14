@@ -28,7 +28,17 @@
     },
     "fetch_url": { "detect_challenges": true, "client_errors": "error" },
     "brave_search": { "api_key": "${BRAVE_SEARCH_API_KEY}" },
-    "tavily": { "api_key": "${TAVILY_API_KEY}" }
+    "tavily": { "api_key": "${TAVILY_API_KEY}" },
+    "view_media": { "pdf": true },
+    "run_command": {
+      "toolchain": {
+        "commands": ["python3", "pip", "unzip", "zip", "pandoc", "pdflatex", "latexmk"],
+        "python_modules": [
+          "pypdf", "pdfplumber", "pypdfium2", "reportlab", "pptx", "docx",
+          "openpyxl", "pandas", "matplotlib", "PIL"
+        ]
+      }
+    }
   },
   "agents": {
     "talos": {

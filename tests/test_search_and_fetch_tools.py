@@ -406,7 +406,7 @@ def test_tools_readiness_endpoint_reports_search_without_the_key(ark_home, tmp_p
     )
     r = client.get("/tools/readiness", headers={"Authorization": "Bearer s3cret"})
     assert r.status_code == 200
-    # Additive keys (e.g. `skills`) may sit beside it; search_web is exact.
+    # Additive keys (e.g. `skills`, `view_media`) may sit beside it; search_web is exact.
     assert r.json()["search_web"] == {"configured": True, "provider": "tavily"}
     assert "tvly-secret" not in r.text
 

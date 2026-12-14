@@ -252,6 +252,9 @@ A skill file that fails to import is otherwise only printed to stderr at
 startup while `/health` stays green; `ok` is false when any agent's
 `always_loaded_skills` entry is missing (not found, failed to import, or
 defines no tools).
+It also reports `view_media` (`{"pdf": …}` — PDF pages enabled and the
+renderer installed) and, when `tools.run_command.toolchain` is configured,
+`toolchain` (which commands and Python modules `run_command` finds).
 
 ## Troubleshooting
 

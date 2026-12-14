@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased — PDF pages in view_media + agent toolchain (Talos review 2026-12)
+
+- **`view_media` reads PDFs as pages.** With `tools.view_media.pdf: true`
+  a PDF's pages are rendered to PNG (pypdfium2 + Pillow, imported lazily;
+  long edge 1568 px, grayscale when the page has no colour) and attached as
+  one image per page — default the first 3, at most 5 per call, new
+  optional `pages` argument (`"1-3"`, `"2,5-6"`, `"7-"`). Rendered pages are
+  cached under `$ARK_HOME/cache/view_media/<sha256>/` (attachments are
+  re-read on every provider call); folders unused for 30 days are pruned.
+  PDFs are recognised by magic bytes too. Default off: the old rejection
+  stays, with a pointer to the setting. New file `ark/pdf_pages.py`.
+- **Toolchain report.** `tools.run_command.toolchain` (`commands`,
+  `python_modules`) makes `GET /tools/readiness` report which of them
+  `run_command` finds on the server's PATH (`ark/toolchain.py`, cached
+  5 minutes). Readiness also reports `view_media.pdf`.
+- **Talos host toolchain.** `deploy/install.sh` installs `unzip zip pandoc
+  texlive-latex-recommended texlive-fonts-recommended latexmk` when missing
+  and builds a read-only venv from the pinned
+  `deploy/agent-tools-requirements.txt` (pypdf, pdfplumber, pypdfium2,
+  reportlab, python-pptx, python-docx, openpyxl, pandas, matplotlib,
+  Pillow) at `/opt/talos-tools/venv-<hash>`, swapped in through the
+  `/opt/talos-tools/.venv` symlink; `ark.service` puts it first on PATH. The
+  template turns on PDF pages and the toolchain report; the Talos persona
+  names what is available; `deploy/scripts/smoke.sh` check 5 fails when the
+  report shows a gap. `requirements.txt` adds pypdfium2 and Pillow.
+  `/health` adds `view_media_pdf` and `agent_toolchain` to `features`.
+
 ## Unreleased — web tools + skill health (Talos review 2026-12)
 
 - **`fetch_url` knows a challenge page.** `tools.fetch_url.detect_challenges`

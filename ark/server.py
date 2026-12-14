@@ -165,10 +165,20 @@ def create_app(config: Config) -> FastAPI:
         # `skills`: what loaded, what failed to import, and any agent's
         # always_loaded_skills entry that is missing (`ok: false`) — the
         # deploy health gate and smoke fail on it.
-        return {
+        # `view_media.pdf`: PDF pages are on and the renderer is installed;
+        # `toolchain` (only when tools.run_command.toolchain is configured):
+        # which commands / python modules run_command finds on PATH.
+        from . import toolchain
+
+        out = {
             "search_web": tools.search_web_readiness(config.tools),
             "skills": skills.health(config.agents),
+            "view_media": tools.view_media_readiness(config.tools),
         }
+        report = toolchain.readiness(config.tools)
+        if report is not None:
+            out["toolchain"] = report
+        return out
 
     @app.get("/agents/{name}/crons/{cron_id}/sessions")
     def list_cron_fires(name: str, cron_id: str, limit: int = 20):
@@ -1305,6 +1315,11 @@ HEALTH_FEATURES: tuple[str, ...] = (
     "fetch_challenge_detect",
     "search_backoff",
     "skill_health",
+    # Talos review 2026-12: view_media renders PDF pages to images when
+    # tools.view_media.pdf is on; /tools/readiness reports `view_media` and,
+    # when tools.run_command.toolchain is configured, `toolchain`.
+    "view_media_pdf",
+    "agent_toolchain",
 )
 
 

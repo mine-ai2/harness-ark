@@ -22,6 +22,11 @@ Group=ark
 WorkingDirectory=/opt/harness-ark
 Environment=ARK_HOME=/mnt/harness-data
 Environment=PYTHONUNBUFFERED=1
+# run_command children inherit this PATH: the agent tools venv
+# (deploy/install.sh, deploy/agent-tools-requirements.txt) comes first, so
+# `python3` / `pip` there have the document toolchain. The server itself runs
+# from the absolute ExecStart path below and does not use it.
+Environment=PATH=/opt/talos-tools/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=/opt/harness-ark/.venv/bin/python -m ark serve
 Restart=on-failure
 RestartSec=5s
