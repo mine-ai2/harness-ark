@@ -56,6 +56,8 @@ jobs:
           # Web-tool policy (2026-12 Talos review): Brave's free plan allows
           # 1 request/s, and challenge pages / 4xx must fail, not read as content.
           python3 -c 'import json; t = json.load(open("/tmp/rendered.json"))["tools"]; s = t["search_web"]; assert s["min_interval_seconds"] >= 1 and s["max_retries"] >= 1 and s["cache_ttl_seconds"] > 0, s; assert t["fetch_url"] == {"detect_challenges": True, "client_errors": "error"}, t'
+          # PDF pages + the run_command toolchain report (2026-12 Talos review).
+          python3 -c 'import json; t = json.load(open("/tmp/rendered.json"))["tools"]; assert t["view_media"] == {"pdf": True}, t; tc = t["run_command"]["toolchain"]; assert "pdflatex" in tc["commands"] and "pypdfium2" in tc["python_modules"], tc'
           # Upstream renamed agents.<n>.max_tokens -> max_output_tokens: a stale
           # key fails config load, a missing one silently drops Talos to 4096.
           python3 -c 'import json; a = json.load(open("/tmp/rendered.json"))["agents"]["talos"]; assert "max_tokens" not in a and a["max_output_tokens"] == 8192 and a["max_turn_tokens"] >= 1000000, a'

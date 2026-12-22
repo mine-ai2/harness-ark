@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # One-time, idempotent host setup for the Ark harness (see deploy/README.md).
 #
-# What it does: service user, venv + deps at /opt/harness-ark/.venv, data
-# volume permissions, systemd unit install + enable.
+# What it does: service user, venv + deps at /opt/harness-ark/.venv, the
+# agent toolchain run_command uses (apt packages + /opt/talos-tools/.venv),
+# data volume permissions, systemd unit install + enable.
 # What it does NOT do: create/mount the data volume (#469), render
 # config.json from the template (render-config.sh / deploy-remote.sh), or
 # start the service.
@@ -71,6 +72,58 @@ if [[ ! -x $APP_DIR/.venv/bin/python ]]; then
 fi
 "$APP_DIR/.venv/bin/pip" install --quiet --upgrade pip
 "$APP_DIR/.venv/bin/pip" install --quiet -r "$APP_DIR/requirements.txt"
+
+# --- Agent toolchain (what run_command finds on PATH) ------------------------
+
+# Talos reads and builds documents with the shell — PDF, DOCX, PPTX, XLSX,
+# LaTeX — and unpacks archives. The 2026-12 chat review found a bare host: no
+# pip, no unzip, no TeX, so the model bootstrapped its own venv and
+# hand-wrote a LaTeX-to-ReportLab converter. apt runs only when a package is
+# missing, so a deploy that changes nothing does no apt-get update.
+AGENT_APT_PACKAGES=(
+    unzip zip pandoc
+    texlive-latex-recommended texlive-fonts-recommended latexmk
+)
+missing=()
+for pkg in "${AGENT_APT_PACKAGES[@]}"; do
+    # shellcheck disable=SC2016  # ${Status} is dpkg-query's format, not bash
+    dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q 'install ok installed' \
+        || missing+=("$pkg")
+done
+if ((${#missing[@]})); then
+    echo "installing agent toolchain packages: ${missing[*]}..."
+    # Lock timeout: unattended-upgrades may hold dpkg on a fresh droplet.
+    apt-get -o DPkg::Lock::Timeout=300 update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 \
+        install -y -qq --no-install-recommends "${missing[@]}"
+fi
+
+# The Python packages run_command sees: a root-owned (read-only for
+# $SERVICE_USER) venv built from the pinned agent-tools-requirements.txt,
+# first on PATH in ark.service. One folder per requirements hash, swapped in
+# through the .venv symlink — a venv cannot be moved after it is built, and
+# the swap keeps the old one whole until the new one is complete.
+TOOLS_DIR=/opt/talos-tools
+TOOLS_REQ="$SCRIPT_DIR/agent-tools-requirements.txt"
+[[ -f $TOOLS_REQ ]] || die "missing $TOOLS_REQ"
+tools_hash="$(sha256sum "$TOOLS_REQ" | cut -c1-12)"
+tools_venv="$TOOLS_DIR/venv-$tools_hash"
+if [[ ! -f $tools_venv/.complete ]]; then
+    echo "building the agent tools venv ($tools_venv)..."
+    rm -rf "$tools_venv"
+    mkdir -p "$TOOLS_DIR"
+    python3 -m venv "$tools_venv"
+    "$tools_venv/bin/pip" install --quiet --upgrade pip
+    "$tools_venv/bin/pip" install --quiet -r "$TOOLS_REQ"
+    touch "$tools_venv/.complete"
+fi
+if [[ $(readlink "$TOOLS_DIR/.venv" 2>/dev/null) != "venv-$tools_hash" ]]; then
+    ln -sfn "venv-$tools_hash" "$TOOLS_DIR/.venv.next"
+    mv -Tf "$TOOLS_DIR/.venv.next" "$TOOLS_DIR/.venv"
+    echo "agent tools venv -> venv-$tools_hash"
+fi
+find "$TOOLS_DIR" -mindepth 1 -maxdepth 1 -type d -name 'venv-*' \
+    ! -name "venv-$tools_hash" -exec rm -rf {} +
 
 # --- Data volume permissions -------------------------------------------------
 

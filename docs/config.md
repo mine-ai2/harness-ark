@@ -170,6 +170,18 @@ or the error body's `quota_current` reaches `quota_limit`; Tavily: HTTP
 432/433) fails with a message that tells the agent not to call `search_web`
 again in the session, whatever the fields above say.
 
+### `tools.view_media`
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `pdf` | bool | no | Render PDF pages to images so the model can see them (`pages` argument: `"1-3"`, `"2,5-6"`, `"7-"`; default the first 3, at most 5 per call). Needs `pypdfium2` and `Pillow` (in `requirements.txt`). Default `false`: a PDF is refused with a pointer to this setting. |
+
+### `tools.run_command`
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `toolchain` | object | no | `{"commands": [...], "python_modules": [...]}` — what `GET /tools/readiness` checks on the server's PATH (the PATH `run_command` inherits); modules are checked with the `python3` found there. Reported as `toolchain: {ok, commands, python: {path, modules}}`, cached 5 minutes. No effect on what the tool may run. |
+
 ### `tools.fetch_url`
 
 Powers the built-in `fetch_url` tool. `fetch_url` walks an ordered chain of

@@ -354,6 +354,18 @@ user, builds the venv, installs dependencies, fixes data-volume permissions,
 and installs + boot-enables the systemd unit. It does **not** render the
 config or start the service.
 
+It also installs the **agent toolchain** `run_command` uses: the apt
+packages `unzip zip pandoc texlive-latex-recommended
+texlive-fonts-recommended latexmk` (only the missing ones; the first deploy
+after this change downloads a few hundred MB of TeX), and a root-owned venv
+from the pinned [agent-tools-requirements.txt](agent-tools-requirements.txt)
+at `/opt/talos-tools/venv-<hash>`, linked as `/opt/talos-tools/.venv` and
+first on the unit's `PATH`. A change to the requirements file builds a new
+venv folder and swaps the link; the old folder is removed. The `ark` user
+cannot write to it: an agent that needs another package uses
+`pip install --target ~/pylib` and `PYTHONPATH`. Check it with
+`GET /tools/readiness` → `toolchain` (smoke check 5 fails on a gap).
+
 Then render the config. Variables:
 
 | Variable | Value |

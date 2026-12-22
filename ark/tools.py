@@ -1312,7 +1312,7 @@ _register(
 # Multi-modal input: attach a media file to this tool call's result so the
 # model perceives it on the next iteration (via the provider's native
 # multimodal content block — image_block for Anthropic, image_url for OpenAI
-# etc.). Images only in v1; PDFs/audio/video land as separate phases.
+# etc.). Images, and PDF pages rendered to images (ark/pdf_pages.py, opt-in).
 # ---------------------------------------------------------------------------
 
 # Media types v1 can route to a provider. The runtime doesn't check the
@@ -1347,13 +1347,69 @@ def _detect_mime(path: Path) -> str:
         return "image/webp"
     if head.startswith(b"GIF87a") or head.startswith(b"GIF89a"):
         return "image/gif"
+    if head.startswith(b"%PDF-"):
+        return "application/pdf"
     mime, _ = mimetypes.guess_type(str(path))
     return mime or "application/octet-stream"
 
 
-def _view_media(*, path: str) -> str:
+def _view_media_pdf_enabled(ctx: "ToolContext") -> bool:
+    """`tools.view_media.pdf` (default off): render PDF pages as images."""
+    tools_cfg = getattr(ctx.config, "tools", None)
+    if not isinstance(tools_cfg, dict):
+        return False
+    cfg = tools_cfg.get("view_media") or {}
+    return isinstance(cfg, dict) and cfg.get("pdf") is True
+
+
+def view_media_readiness(tools_cfg: dict | None) -> dict:
+    """Operator-facing readiness of `view_media` (GET /tools/readiness)."""
+    from . import pdf_pages
+
+    cfg = (tools_cfg or {}).get("view_media") or {}
+    enabled = isinstance(cfg, dict) and cfg.get("pdf") is True
+    return {"pdf": enabled and pdf_pages.is_available(), "pdf_enabled": enabled}
+
+
+def _view_pdf_pages(ctx: "ToolContext", full: Path, pages: object) -> str:
+    from . import pdf_pages
+
+    try:
+        rendered = pdf_pages.render(full, pages)
+    except pdf_pages.PdfPagesError as e:
+        raise ToolError(str(e))
+    if ctx.pending_attachments is None:
+        ctx.pending_attachments = []
+    for image in rendered.images:
+        ctx.pending_attachments.append(
+            {"type": "image", "path": str(image), "mime": "image/png"}
+        )
+    shown = pdf_pages.format_pages(rendered.pages)
+    noun = "page" if len(rendered.pages) == 1 else "pages"
+    ack = (
+        f"attached {noun} {shown} of {rendered.total} of {full.name!r} as images "
+        f"(PNG, long edge <= {pdf_pages.MAX_EDGE_PX} px) to this tool call's "
+        "result; the model will see them on the next iteration."
+    )
+    if rendered.skipped:
+        ack += (
+            f" Pages {pdf_pages.format_pages(rendered.skipped)} were not attached "
+            f"(at most {pdf_pages.MAX_PAGES_PER_CALL} per call) — call view_media "
+            "again with those pages."
+        )
+    else:
+        nxt = rendered.pages[-1] + 1
+        if nxt <= rendered.total:
+            last = min(rendered.total, nxt + pdf_pages.MAX_PAGES_PER_CALL - 1)
+            more = f"{nxt}" if nxt == last else f"{nxt}-{last}"
+            ack += f' More: view_media(path, pages="{more}").'
+    return ack
+
+
+def _view_media(*, path: str, pages: str | None = None) -> str:
     """Attach a media file to this tool call's result so the model perceives
-    it on the next iteration. v1: images only (PNG/JPEG/WebP/GIF).
+    it on the next iteration. Images (PNG/JPEG/WebP/GIF), and PDF pages
+    rendered to images when `tools.view_media.pdf` is on.
 
     Appends to `current_context().pending_attachments`; the runtime drains
     that list into the ToolResult's `attachments` field after the tool
@@ -1369,11 +1425,21 @@ def _view_media(*, path: str) -> str:
     if not full.is_file():
         raise ToolError(f"not a file: {path}")
     mime = _detect_mime(full)
+    if mime == "application/pdf":
+        if _view_media_pdf_enabled(ctx):
+            return _view_pdf_pages(ctx, full, pages)
+        raise ToolError(
+            "unsupported media type 'application/pdf' on this deployment — PDF "
+            "pages are off (tools.view_media.pdf). Extract the text with "
+            "run_command (pypdf) instead."
+        )
+    if pages is not None:
+        raise ToolError("`pages` applies to PDFs only — omit it for an image")
     kind = _SUPPORTED_MEDIA_MIMES_V1.get(mime)
     if kind is None:
         raise ToolError(
-            f"unsupported media type {mime!r} for v1 — images only "
-            "(PNG/JPEG/WebP/GIF). PDF/audio/video coming in later phases."
+            f"unsupported media type {mime!r} — view_media takes images "
+            "(PNG/JPEG/WebP/GIF) and, where enabled, PDFs; not audio or video."
         )
     # Register the attachment on the context — the runtime will fold it
     # into the ToolResult the provider sees on the next iteration.
@@ -1399,16 +1465,28 @@ _register(
             "reading its path or filename) — e.g. an image the user uploaded "
             "(`uploads/<name>`). `path` can be absolute or relative to your "
             "current working directory (the project root in a project "
-            "session, your workspace otherwise). Currently supports images only: PNG, JPEG, "
-            "WebP, GIF. Audio, video, and PDF support may follow. If the "
-            "model your agent is running on can't process this media type, "
-            "the next provider call will error — don't retry with the same "
-            "media; find a text-based alternative."
+            "session, your workspace otherwise). Supports images (PNG, JPEG, "
+            "WebP, GIF) and, where the deployment enables it, PDFs: each "
+            "requested page arrives as an image (default the first 3 pages, "
+            "at most 5 per call; ask for more with `pages`). Use it for a "
+            "scanned or visual PDF (stamps, signatures, tables, plats) "
+            "instead of scraping the file's internals. If the model your "
+            "agent is running on can't process this media type, the next "
+            "provider call will error — don't retry with the same media; "
+            "find a text-based alternative."
         ),
         input_schema={
             "type": "object",
             "properties": {
                 "path": {"type": "string"},
+                "pages": {
+                    "type": "string",
+                    "description": (
+                        "PDF only: 1-based pages, e.g. \"1-3\", \"7\", "
+                        "\"2,5-6\" or \"10-\" (to the end). Default: the "
+                        "first 3. At most 5 are attached per call."
+                    ),
+                },
             },
             "required": ["path"],
         },
