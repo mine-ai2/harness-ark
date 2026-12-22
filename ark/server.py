@@ -78,8 +78,10 @@ def create_app(config: Config) -> FastAPI:
         # without version sniffing (mid_turn_input: a user_message sent
         # while a turn runs is injected into it; max_iterations_override:
         # session metadata `max_iterations` raises the tool-loop ceiling and
-        # `done` carries `iterations` / `max_iterations` — see
-        # docs/sessions.md). Additive: clients must ignore unknown entries.
+        # `done` carries `iterations` / `max_iterations`; tool_policy:
+        # session metadata `tool_policy` is validated, enforced and echoed —
+        # see docs/sessions.md). Additive: clients must ignore unknown
+        # entries.
         return {"ok": True, "features": list(HEALTH_FEATURES)}
 
     @app.get("/agents")
@@ -102,10 +104,12 @@ def create_app(config: Config) -> FastAPI:
             raise HTTPException(404, "unknown agent")
         provider_cfg = config.providers[agent.provider]
         heartbeat = conn.execute(
-            "SELECT heartbeat_seconds FROM agent_state WHERE agent_name = ?", (name,)
+            "SELECT heartbeat_seconds, heartbeat_tool_policy_json "
+            "FROM agent_state WHERE agent_name = ?",
+            (name,),
         ).fetchone()
         crons = conn.execute(
-            "SELECT id, expr, prompt, project_id, max_tokens "
+            "SELECT id, expr, prompt, project_id, max_tokens, tool_policy_json "
             "FROM crons WHERE agent_name = ? AND enabled = 1",
             (name,),
         ).fetchall()
@@ -122,7 +126,7 @@ def create_app(config: Config) -> FastAPI:
                     "always_loaded": server_name in agent.always_loaded_mcp_servers,
                 }
             )
-        return {
+        detail = {
             "name": agent.name,
             "provider": agent.provider,
             "provider_type": provider_cfg.provider_type,
@@ -131,21 +135,34 @@ def create_app(config: Config) -> FastAPI:
             "always_loaded_skills": agent.always_loaded_skills,
             "mcp_servers": mcp_status,
             "heartbeat_seconds": heartbeat["heartbeat_seconds"] if heartbeat else None,
-            "crons": [dict(r) for r in crons],
+            "crons": [_cron_to_json(r) for r in crons],
             "speed_hints": runtime.effective_speed_hints(
                 agent, provider_cfg.provider_type
             ),
         }
+        # Present only when the heartbeat was turned on by a session with a
+        # tool policy: its sessions run under that policy.
+        heartbeat_policy = _schedule_tool_policy(
+            heartbeat["heartbeat_tool_policy_json"] if heartbeat else None
+        )
+        if heartbeat_policy is not None:
+            detail["heartbeat_tool_policy"] = heartbeat_policy
+        return detail
 
     @app.put("/agents/{name}/heartbeat")
     async def set_heartbeat(name: str, body: dict):
         if name not in config.agents:
             raise HTTPException(404, "unknown agent")
         seconds = body.get("interval_seconds")
+        # A heartbeat turned on by a session with a tool policy carries that
+        # policy (agent_state.heartbeat_tool_policy_json). Changing the
+        # interval here keeps it; turning the heartbeat off clears it, so
+        # off-then-on is how an operator takes the heartbeat back.
         if seconds is None:
             conn.execute(
                 "INSERT INTO agent_state(agent_name, heartbeat_seconds) VALUES (?, NULL) "
-                "ON CONFLICT(agent_name) DO UPDATE SET heartbeat_seconds = NULL",
+                "ON CONFLICT(agent_name) DO UPDATE SET heartbeat_seconds = NULL, "
+                "heartbeat_tool_policy_json = NULL",
                 (name,),
             )
         else:
@@ -250,13 +267,13 @@ def create_app(config: Config) -> FastAPI:
         if name not in config.agents:
             raise HTTPException(404, "unknown agent")
         rows = conn.execute(
-            "SELECT id, expr, prompt, enabled, project_id, max_tokens "
+            "SELECT id, expr, prompt, enabled, project_id, max_tokens, tool_policy_json "
             "FROM crons WHERE agent_name = ? ORDER BY id",
             (name,),
         ).fetchall()
         out: list[dict] = []
         for r in rows:
-            d = dict(r)
+            d = _cron_to_json(r)
             d["project_name"] = None
             if d["project_id"]:
                 p = projects.get(conn, d["project_id"])
@@ -304,6 +321,9 @@ def create_app(config: Config) -> FastAPI:
 
         # Build the SET clause dynamically so unspecified fields are preserved
         # on upsert. Base fields (expr, prompt, enabled) always update.
+        # `tool_policy_json` is never written here: a cron made by a session
+        # with a tool policy keeps that policy through an edit (delete and
+        # re-create to lift it); a cron first made here has none.
         set_clauses = ["expr=excluded.expr", "prompt=excluded.prompt", "enabled=1"]
         insert_cols = ["agent_name", "id", "expr", "prompt", "enabled"]
         insert_vals: list = [name, cron_id, expr, prompt, 1]
@@ -359,6 +379,18 @@ def create_app(config: Config) -> FastAPI:
         if metadata is not None and not isinstance(metadata, dict):
             raise HTTPException(400, "metadata must be a JSON object")
 
+        # `metadata.tool_policy` restricts the session's built-in tools for
+        # its whole life (ark/tools.py). Refused unless well-formed; the
+        # response echoes the enforced policy, which is how a client tells
+        # this harness from an older one that stores the key and ignores it.
+        tool_policy: dict | None = None
+        if metadata is not None and tools.TOOL_POLICY_KEY in metadata:
+            try:
+                tool_policy = tools.validate_tool_policy(metadata[tools.TOOL_POLICY_KEY])
+            except tools.ToolPolicyError as e:
+                raise HTTPException(400, str(e))
+            metadata = {**metadata, tools.TOOL_POLICY_KEY: tool_policy}
+
         if project_id is not None:
             p = projects.get(conn, project_id)
             if p is None or p.deleted_at is not None:
@@ -369,6 +401,8 @@ def create_app(config: Config) -> FastAPI:
         )
         if ctx_text:
             runtime.append_context(conn, sid, ctx_text)
+        if tool_policy is not None:
+            return {"id": sid, "tool_policy": tools.session_tool_policy(metadata)}
         return {"id": sid}
 
     @app.post("/agents/{name}/sessions/{sid}/context")
@@ -827,7 +861,9 @@ def create_app(config: Config) -> FastAPI:
     def get_session_metadata(sid: str):
         """Session metadata: id, agent_name, kind, timestamps, project + cron
         bindings. When this is a cron-kind session, also include the cron's
-        prompt for transcript readability."""
+        prompt for transcript readability. When the session has a tool
+        policy, `tool_policy` is the enforced one (the only part of the
+        client-supplied metadata a read API shows)."""
         row = conn.execute(
             "SELECT id, agent_name, kind, created_at, ended_at, project_id, cron_id "
             "FROM sessions WHERE id = ?",
@@ -842,6 +878,9 @@ def create_app(config: Config) -> FastAPI:
                 (body["agent_name"], body["cron_id"]),
             ).fetchone()
             body["cron_prompt"] = cron_row["prompt"] if cron_row else None
+        tool_policy = tools.session_tool_policy(runtime.session_metadata(conn, sid))
+        if tool_policy is not None:
+            body["tool_policy"] = tool_policy
         return body
 
     @app.get("/agents/{name}/sessions/{sid}/history")
@@ -1320,7 +1359,28 @@ HEALTH_FEATURES: tuple[str, ...] = (
     # when tools.run_command.toolchain is configured, `toolchain`.
     "view_media_pdf",
     "agent_toolchain",
+    # Per-session tool policy: create-session metadata `tool_policy:
+    # {"builtins": [...]}` is validated (400), enforced for the session's
+    # life, and echoed by the create response and GET /sessions/{sid}. A
+    # harness without this entry stores the key and ignores it.
+    "tool_policy",
 )
+
+
+def _schedule_tool_policy(raw: str | None) -> dict | None:
+    """The tool policy a cron / heartbeat row carries, as enforced on the
+    sessions it starts; None when it has none."""
+    return tools.session_tool_policy(tools.schedule_policy_metadata(raw))
+
+
+def _cron_to_json(row: sqlite3.Row) -> dict:
+    """A crons row for the wire. `tool_policy` appears only on a cron made
+    by a session that had one."""
+    d = dict(row)
+    policy = _schedule_tool_policy(d.pop("tool_policy_json", None))
+    if policy is not None:
+        d["tool_policy"] = policy
+    return d
 
 
 def _session_op_error(exc: "session_ops.SessionOpError") -> JSONResponse:

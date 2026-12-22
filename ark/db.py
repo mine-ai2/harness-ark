@@ -120,6 +120,16 @@ MIGRATIONS: list[tuple[int, str]] = [
         # that must not transit the model.
         "ALTER TABLE sessions ADD COLUMN metadata_json TEXT;",
     ),
+    (
+        8,
+        # Per-session tool policy (ark/tools.py): a cron or heartbeat set by a
+        # session that has one keeps it here, and every session the schedule
+        # starts is created under it. NULL (every existing row) = no policy.
+        """
+        ALTER TABLE crons ADD COLUMN tool_policy_json TEXT;
+        ALTER TABLE agent_state ADD COLUMN heartbeat_tool_policy_json TEXT;
+        """,
+    ),
 ]
 
 

@@ -354,6 +354,7 @@ def test_health_advertises_max_iterations_override(ark_home, tmp_path):
             "rewind", "fork", "progress",
             "fetch_challenge_detect", "search_backoff", "skill_health",
             "view_media_pdf", "agent_toolchain",
+            "tool_policy",
         ],
     }
 

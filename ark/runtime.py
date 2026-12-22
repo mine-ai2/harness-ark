@@ -1507,6 +1507,11 @@ async def run_user_turn(
         agent, provider_cfg.provider_type, speed
     )
     skills_for_session = loaded_skills(session_id)
+    # The session's tool policy (create metadata `tool_policy`, see
+    # ark/tools.py): the built-ins it may be offered, or None for all of
+    # them. Fixed at creation, so one read covers the turn; tools.execute
+    # checks it again from ToolContext.metadata on every call.
+    session_builtins = tools.session_builtins(session_metadata(conn, session_id))
     project = session_project(conn, session_id)
 
     last_stop_reason: str | None = None
@@ -1600,7 +1605,7 @@ async def run_user_turn(
                     row_id=injected_id,
                 )
         turn_messages, system = _llm_request()
-        active = tools.active_schemas(agent, skills_for_session)
+        active = tools.active_schemas(agent, skills_for_session, session_builtins)
         pending_tool_calls: list[ToolCallEvent] = []
         turn_text = ""
 
