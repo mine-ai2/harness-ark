@@ -406,7 +406,8 @@ def test_tools_readiness_endpoint_reports_search_without_the_key(ark_home, tmp_p
     )
     r = client.get("/tools/readiness", headers={"Authorization": "Bearer s3cret"})
     assert r.status_code == 200
-    assert r.json() == {"search_web": {"configured": True, "provider": "tavily"}}
+    # Additive keys (e.g. `skills`) may sit beside it; search_web is exact.
+    assert r.json()["search_web"] == {"configured": True, "provider": "tavily"}
     assert "tvly-secret" not in r.text
 
 
@@ -414,6 +415,6 @@ def test_tools_readiness_endpoint_requires_auth_and_reports_unconfigured(ark_hom
     client = _readiness_client(tmp_path, {})
     assert client.get("/tools/readiness").status_code == 401
     r = client.get("/tools/readiness", headers={"Authorization": "Bearer s3cret"})
-    assert r.json() == {"search_web": {"configured": False, "provider": "brave"}}
+    assert r.json()["search_web"] == {"configured": False, "provider": "brave"}
     # /health stays the unauthenticated liveness contract, untouched.
     assert client.get("/health").json()["ok"] is True

@@ -478,6 +478,12 @@ curl -fsS -H "Authorization: Bearer $ARK_AUTH_SECRET" https://<domain>/tools/rea
 run, no credits spent) and never returns the key. MineAI's Admin →
 Environment page shows the same answer as the "Harness web search" row.
 
+The same endpoint's `skills` entry is the **skill gate**: `deploy-remote.sh`
+(phase 6, after `/health`) and `deploy/scripts/smoke.sh` (check 1b) fail when
+an agent's `always_loaded_skills` entry did not load — for Talos,
+`mineai_tools`, without which the model has no gateway tools. Other skill
+import failures are printed, not fatal.
+
 **VM contract** (satisfied by cloud-init at provision time — see
 "Provisioning" above): a `deploy` user whose `authorized_keys` holds the
 environment's deploy public key, with passwordless sudo

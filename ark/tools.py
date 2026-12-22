@@ -309,21 +309,238 @@ def search_web_readiness(tools_cfg: dict | None) -> dict:
     return {"configured": bool(api_key), "provider": provider}
 
 
+# --- search_web call policy (opt-in; all default off) ------------------------
+#
+# tools.search_web.min_interval_seconds  process-wide spacing between provider
+#                                        calls (Brave's free plan: 1 req/s)
+# tools.search_web.max_retries           retries of an HTTP 429 that is a RATE
+#                                        limit (never a used-up quota)
+# tools.search_web.max_retry_wait_seconds  longest Retry-After honoured (10)
+# tools.search_web.cache_ttl_seconds     identical (provider, query, count)
+#                                        searches answered from memory
+
+_SEARCH_CACHE_MAX = 256
+_search_cache: "dict[tuple, tuple[float, str]]" = {}
+_search_slot_lock = threading.Lock()
+_search_next_slot = 0.0
+# Indirection so tests can observe waits without sleeping.
+_search_sleep = asyncio.sleep
+_search_clock = None  # None → time.monotonic
+
+
+def _search_now() -> float:
+    import time as _time
+
+    return (_search_clock or _time.monotonic)()
+
+
+def _reset_search_state() -> None:
+    """Forget cached results and the spacing slot (tests, config reloads)."""
+    global _search_next_slot
+    _search_cache.clear()
+    with _search_slot_lock:
+        _search_next_slot = 0.0
+
+
+@dataclass
+class _SearchPolicy:
+    min_interval: float = 0.0
+    max_retries: int = 0
+    max_retry_wait: float = 10.0
+    cache_ttl: float = 0.0
+
+
+def _search_policy(tools_cfg: dict) -> _SearchPolicy:
+    cfg = tools_cfg.get("search_web") or {}
+    try:
+        return _SearchPolicy(
+            min_interval=max(0.0, float(cfg.get("min_interval_seconds") or 0)),
+            max_retries=max(0, int(cfg.get("max_retries") or 0)),
+            max_retry_wait=max(0.0, float(cfg.get("max_retry_wait_seconds", 10) or 0)),
+            cache_ttl=max(0.0, float(cfg.get("cache_ttl_seconds") or 0)),
+        )
+    except (TypeError, ValueError) as e:
+        raise ToolError(f"search_web misconfigured: {e}")
+
+
+async def _search_wait_turn(policy: _SearchPolicy) -> None:
+    """Reserve the next provider slot (process-wide) and sleep until it."""
+    global _search_next_slot
+    if policy.min_interval <= 0:
+        return
+    with _search_slot_lock:
+        now = _search_now()
+        slot = max(now, _search_next_slot)
+        _search_next_slot = slot + policy.min_interval
+    wait = slot - now
+    if wait > 0:
+        await _search_sleep(wait)
+
+
+def _search_cache_key(provider: str, query: str, count: int) -> tuple:
+    return (provider, " ".join(query.split()).casefold(), count)
+
+
+def _search_cache_get(key: tuple) -> str | None:
+    hit = _search_cache.get(key)
+    if hit is None:
+        return None
+    expires, text = hit
+    if expires <= _search_now():
+        _search_cache.pop(key, None)
+        return None
+    return text
+
+
+def _search_cache_put(key: tuple, text: str, ttl: float) -> None:
+    if len(_search_cache) >= _SEARCH_CACHE_MAX:
+        # Oldest insertion first (dicts keep insertion order).
+        _search_cache.pop(next(iter(_search_cache)))
+    _search_cache[key] = (_search_now() + ttl, text)
+
+
+def _header_seconds(value: str | None) -> float | None:
+    """Seconds from a Retry-After / first X-RateLimit-Reset value (delta form
+    only — an HTTP-date is ignored)."""
+    if not value:
+        return None
+    first = value.split(",")[0].strip()
+    try:
+        return max(0.0, float(first))
+    except ValueError:
+        return None
+
+
+def _json_or_none(r) -> dict | None:
+    try:
+        data = r.json()
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _search_quota(provider: str, r) -> dict | None:
+    """Facts about a used-up plan quota, or None when the error is not one.
+    A quota is never retried: it does not come back for hours or days."""
+    if provider == "tavily":
+        # Tavily: 432 plan limit, 433 pay-as-you-go limit.
+        return {} if r.status_code in (432, 433) else None
+    if r.status_code not in (402, 429):
+        return None
+    facts: dict = {}
+    remaining = [p.strip() for p in (r.headers.get("x-ratelimit-remaining") or "").split(",") if p.strip()]
+    resets = [p.strip() for p in (r.headers.get("x-ratelimit-reset") or "").split(",") if p.strip()]
+    exhausted = r.status_code == 402
+    # Brave: "<per-second>, <per-month>" — the last window is the quota.
+    if len(remaining) >= 2 and remaining[-1] == "0":
+        exhausted = True
+        if len(resets) >= 2:
+            facts["reset_seconds"] = _header_seconds(resets[-1])
+    err = ((_json_or_none(r) or {}).get("error")) or {}
+    if isinstance(err, dict):
+        if "QUOTA" in str(err.get("code") or "").upper():
+            exhausted = True
+        meta = err.get("meta") or {}
+        if isinstance(meta, dict):
+            limit, current = meta.get("quota_limit"), meta.get("quota_current")
+            if isinstance(limit, int) and isinstance(current, int) and limit > 0:
+                facts.update(limit=limit, used=current)
+                if current >= limit:
+                    exhausted = True
+            if meta.get("plan"):
+                facts["plan"] = str(meta["plan"])
+    return facts if exhausted else None
+
+
+def _search_quota_message(label: str, facts: dict) -> str:
+    detail = []
+    if facts.get("plan"):
+        detail.append(f"{facts['plan']} plan")
+    if "used" in facts and "limit" in facts:
+        detail.append(f"{facts['used']} of {facts['limit']} requests used")
+    reset = facts.get("reset_seconds")
+    if reset:
+        days = reset / 86400
+        detail.append(f"resets in about {days:.0f} days" if days >= 1.5 else f"resets in about {max(1, round(reset / 3600))} h")
+    extra = f" ({'; '.join(detail)})" if detail else ""
+    return (
+        f"search_web unavailable: the {label} quota for this plan is used up{extra}. "
+        "Do not call search_web again in this session — work from fetch_url on "
+        "sources you already know, or tell the user web search is unavailable "
+        "until the quota resets."
+    )
+
+
+async def _search_send(provider: str, label: str, send, policy: _SearchPolicy):
+    """One provider request under the policy: spacing before every attempt,
+    429 rate limits retried (Retry-After honoured, capped), quotas not."""
+    import httpx as _httpx
+
+    attempt = 0
+    while True:
+        await _search_wait_turn(policy)
+        try:
+            r = await send()
+        except (_httpx.NetworkError, _httpx.TimeoutException, _httpx.HTTPError) as e:
+            raise ToolError(f"{label} request failed: {type(e).__name__}: {e}")
+        if r.status_code != 429 or attempt >= policy.max_retries:
+            return r, attempt
+        if _search_quota(provider, r) is not None:
+            return r, attempt
+        wait = _header_seconds(r.headers.get("retry-after"))
+        if wait is None:
+            wait = _header_seconds(r.headers.get("x-ratelimit-reset"))
+        if wait is None:
+            wait = max(policy.min_interval, 1.0)
+        if wait > policy.max_retry_wait:
+            return r, attempt
+        attempt += 1
+        await _search_sleep(wait)
+
+
+def _search_http_error(provider: str, label: str, r, retries: int) -> ToolError:
+    quota = _search_quota(provider, r)
+    if quota is not None:
+        return ToolError(_search_quota_message(
+            "Brave Search" if provider == "brave" else "Tavily", quota
+        ))
+    msg = f"{label} HTTP {r.status_code}: {r.text[:300]}"
+    if r.status_code == 429:
+        tried = f" after {retries} retr{'y' if retries == 1 else 'ies'}" if retries else ""
+        msg += (
+            f"\n\nRate limited{tried}: run searches one at a time, not in "
+            "parallel, and wait a few seconds before the next one."
+        )
+    return ToolError(msg)
+
+
 async def _search_web(*, query: str, count: int = 10) -> str:
     ctx = current_context()
     tools_cfg = ctx.config.tools or {}
     provider = _search_web_provider(tools_cfg)
     if provider == "brave":
-        return await _search_web_brave(tools_cfg, query, count)
-    if provider == "tavily":
-        return await _search_web_tavily(tools_cfg, query, count)
-    raise ToolError(
-        f"unknown search_web provider {provider!r}. Configure tools.search_web.provider "
-        "to one of: 'brave', 'tavily'."
-    )
+        run = _search_web_brave
+    elif provider == "tavily":
+        run = _search_web_tavily
+    else:
+        raise ToolError(
+            f"unknown search_web provider {provider!r}. Configure tools.search_web.provider "
+            "to one of: 'brave', 'tavily'."
+        )
+    policy = _search_policy(tools_cfg)
+    count = max(1, min(int(count), 20))
+    key = _search_cache_key(provider, query, count)
+    if policy.cache_ttl > 0:
+        cached = _search_cache_get(key)
+        if cached is not None:
+            return cached
+    text = await run(tools_cfg, query, count, policy)
+    if policy.cache_ttl > 0:
+        _search_cache_put(key, text, policy.cache_ttl)
+    return text
 
 
-async def _search_web_brave(tools_cfg: dict, query: str, count: int) -> str:
+async def _search_web_brave(tools_cfg: dict, query: str, count: int, policy: _SearchPolicy | None = None) -> str:
     import re as _re
 
     import httpx as _httpx
@@ -335,9 +552,10 @@ async def _search_web_brave(tools_cfg: dict, query: str, count: int) -> str:
             "search_web (brave) requires `tools.brave_search.api_key` to be set in config.json"
         )
     count = max(1, min(int(count), 20))
-    try:
+
+    async def send():
         async with _httpx.AsyncClient(timeout=15) as client:
-            r = await client.get(
+            return await client.get(
                 "https://api.search.brave.com/res/v1/web/search",
                 headers={
                     "X-Subscription-Token": api_key,
@@ -345,10 +563,10 @@ async def _search_web_brave(tools_cfg: dict, query: str, count: int) -> str:
                 },
                 params={"q": query, "count": count},
             )
-    except (_httpx.NetworkError, _httpx.TimeoutException, _httpx.HTTPError) as e:
-        raise ToolError(f"brave_search request failed: {type(e).__name__}: {e}")
+
+    r, retries = await _search_send("brave", "brave_search", send, policy or _SearchPolicy())
     if r.status_code >= 400:
-        raise ToolError(f"brave_search HTTP {r.status_code}: {r.text[:300]}")
+        raise _search_http_error("brave", "brave_search", r, retries)
     data = r.json()
     results = ((data.get("web") or {}).get("results") or [])[:count]
     if not results:
@@ -362,7 +580,7 @@ async def _search_web_brave(tools_cfg: dict, query: str, count: int) -> str:
     return "\n".join(lines)
 
 
-async def _search_web_tavily(tools_cfg: dict, query: str, count: int) -> str:
+async def _search_web_tavily(tools_cfg: dict, query: str, count: int, policy: _SearchPolicy | None = None) -> str:
     import httpx as _httpx
 
     vendor = tools_cfg.get("tavily") or {}
@@ -379,13 +597,14 @@ async def _search_web_tavily(tools_cfg: dict, query: str, count: int) -> str:
         "search_depth": search_depth,
         "max_results": count,
     }
-    try:
+
+    async def send():
         async with _httpx.AsyncClient(timeout=20) as client:
-            r = await client.post("https://api.tavily.com/search", json=body)
-    except (_httpx.NetworkError, _httpx.TimeoutException, _httpx.HTTPError) as e:
-        raise ToolError(f"tavily_search request failed: {type(e).__name__}: {e}")
+            return await client.post("https://api.tavily.com/search", json=body)
+
+    r, retries = await _search_send("tavily", "tavily_search", send, policy or _SearchPolicy())
     if r.status_code >= 400:
-        raise ToolError(f"tavily_search HTTP {r.status_code}: {r.text[:300]}")
+        raise _search_http_error("tavily", "tavily_search", r, retries)
     data = r.json()
     results = (data.get("results") or [])[:count]
     if not results:
@@ -413,7 +632,7 @@ async def _fetch_url(*, url: str, timeout_seconds: float = 15) -> str:
         # `tools_cfg` doubles as vendor blocks: e.g. `tools.tavily.api_key` is
         # picked up by a `{"provider": "tavily"}` resolver entry that doesn't
         # specify its own api_key. Per-entry config still wins on conflict.
-        chain = resolvers.build_chain(spec, vendor_blocks=tools_cfg)
+        chain = resolvers.build_chain(spec, vendor_blocks=tools_cfg, defaults=cfg)
     except resolvers.ResolverConfigError as e:
         raise ToolError(f"fetch_url misconfigured: {e}")
     # Per-resolver timeout; whole-chain budget is bounded since each resolver

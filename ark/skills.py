@@ -129,12 +129,19 @@ class Skill:
 
 
 _skills: dict[str, Skill] = {}
+# Skill files that failed to import on the last discover(), so an operator
+# can see them (GET /tools/readiness) instead of the model meeting
+# "unknown tool: …" mid-turn. Keyed by "<scope>/<skill name>".
+_failed: dict[str, dict[str, str]] = {}
+
+_FAILURE_TEXT_MAX = 500
 
 
 def discover(agent_names: list[str] | None = None) -> None:
     """Re-scan global + per-agent skill directories and (re)populate the registry."""
 
     _skills.clear()
+    _failed.clear()
     _load_dir(paths.skills_dir(), scope="global")
     for name in agent_names or []:
         _load_dir(paths.agent_skills_dir(name), scope=f"agent:{name}")
@@ -152,6 +159,11 @@ def _load_dir(dir_path: Path, scope: str) -> None:
             module = _import_skill(py, f"ark_skill__{scope.replace(':', '_')}__{skill_name}")
         except Exception as e:  # noqa: BLE001
             print(f"[skills] failed to load {py}: {e}", file=sys.stderr)
+            _failed[f"{scope}/{skill_name}"] = {
+                "name": skill_name,
+                "scope": scope,
+                "error": f"{type(e).__name__}: {e}"[:_FAILURE_TEXT_MAX],
+            }
             continue
         tools: list[SkillTool] = []
         for attr_name in dir(module):
@@ -188,3 +200,38 @@ def manifest() -> list[tuple[str, str]]:
 
 def all_skills() -> list[Skill]:
     return list(_skills.values())
+
+
+def failures() -> list[dict[str, str]]:
+    """Skill files that failed to import on the last discover()."""
+    return list(_failed.values())
+
+
+def health(agents: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Operator view of the skill registry: what loaded (with tool counts),
+    what failed to import, and every `always_loaded_skills` entry of the
+    given agents (name → AgentConfig-like with `.always_loaded_skills`) that
+    is not available — the case where a session's model calls a tool the
+    harness does not have."""
+
+    missing = []
+    for agent_name, agent in (agents or {}).items():
+        for skill_name in getattr(agent, "always_loaded_skills", None) or []:
+            skill = _skills.get(skill_name)
+            if skill is None or not skill.tools:
+                missing.append({
+                    "agent": agent_name,
+                    "skill": skill_name,
+                    "reason": "failed to import" if any(
+                        f["name"] == skill_name for f in _failed.values()
+                    ) else ("defines no tools" if skill is not None else "not found"),
+                })
+    return {
+        "ok": not missing,
+        "loaded": [
+            {"name": s.name, "tools": len(s.tools)}
+            for s in sorted(_skills.values(), key=lambda s: s.name)
+        ],
+        "failed": failures(),
+        "missing_always_loaded": missing,
+    }

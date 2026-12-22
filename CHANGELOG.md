@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased — web tools + skill health (Talos review 2026-12)
+
+- **`fetch_url` knows a challenge page.** `tools.fetch_url.detect_challenges`
+  recognises bot-challenge interstitials (Cloudflare "Just a moment...",
+  `cf-mitigated: challenge`, DataDome, PerimeterX, Sucuri, DDoS-Guard) on any
+  status, 200 included: the resolver fails with "blocked by a bot challenge
+  … do not retry this URL" and the chain falls through to a renderer, instead
+  of handing the agent the challenge HTML as page content.
+- **`fetch_url` 4xx as failures.** `tools.fetch_url.client_errors: "error"`
+  turns a 4xx into a failed fetch with a one-line reason; 404/410/401/403
+  stop the chain (`FetchResult.terminal`), a 429 or bot-wall 403 falls
+  through. Default `"content"` keeps today's `HTTP 404\n\n<body>` result.
+- **`search_web` call policy.** `tools.search_web.min_interval_seconds`
+  (process-wide spacing), `max_retries` + `max_retry_wait_seconds` (HTTP 429
+  rate limits retried, honouring `Retry-After`), `cache_ttl_seconds`
+  (identical searches from memory). All default off. A used-up plan quota
+  (Brave monthly window, Tavily 432/433) is never retried and fails with a
+  message telling the agent not to call `search_web` again in the session.
+- **Skill health.** A skill file that fails to import used to be printed to
+  stderr only. `GET /tools/readiness` now carries `skills` (loaded, failed,
+  `missing_always_loaded`); the deploy health gate (phase 6) and
+  `deploy/scripts/smoke.sh` (check 1b) fail when an agent's always-loaded
+  skill is missing.
+- **Talos template** turns the policy on: search spaced 1.1 s (Brave free
+  plan: 1 req/s), 2 retries, 10-minute cache; challenge detection and
+  `client_errors: "error"`. `/health` adds `fetch_challenge_detect`,
+  `search_backoff` and `skill_health` to `features`.
+
 ## Unreleased — turn progress frames (mine-capstone#1426)
 
 - **`progress` wire frames** while a turn runs: `model_start` (and a retry

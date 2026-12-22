@@ -19,7 +19,14 @@
       "url": "${MINEAI_GATEWAY_URL}",
       "secret": "${MINEAI_GATEWAY_SECRET}"
     },
-    "search_web": { "provider": "${SEARCH_WEB_PROVIDER}" },
+    "search_web": {
+      "provider": "${SEARCH_WEB_PROVIDER}",
+      "min_interval_seconds": 1.1,
+      "max_retries": 2,
+      "max_retry_wait_seconds": 10,
+      "cache_ttl_seconds": 600
+    },
+    "fetch_url": { "detect_challenges": true, "client_errors": "error" },
     "brave_search": { "api_key": "${BRAVE_SEARCH_API_KEY}" },
     "tavily": { "api_key": "${TAVILY_API_KEY}" }
   },
