@@ -106,19 +106,19 @@ def test_fork_v5_database_is_repaired_to_upstream_numbering(tmp_path):
     )
     conn.execute("PRAGMA user_version = 5")
 
-    assert db.migrate(conn) == db.MIGRATIONS[-1][0] == 7
+    assert db.migrate(conn) == db.MIGRATIONS[-1][0] == 8
     cron_cols = {r[1] for r in conn.execute("PRAGMA table_info(crons)")}
     assert {"project_id", "max_tokens"} <= cron_cols
     # Data survives; the new columns are NULL for existing rows.
     assert conn.execute("SELECT metadata_json FROM sessions").fetchone()[0] == '{"k": 1}'
     assert tuple(conn.execute("SELECT project_id, max_tokens FROM crons").fetchone()) == (None, None)
     # And it stays put on the next start.
-    assert db.migrate(conn) == 7
+    assert db.migrate(conn) == 8
 
 
 def test_upstream_v5_database_takes_the_normal_path(tmp_path):
     conn = db.connect(tmp_path / "upstream.db")
     _build_at(conn, 5)
-    assert db.migrate(conn) == 7
+    assert db.migrate(conn) == 8
     assert "metadata_json" in {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}
     assert "max_tokens" in {r[1] for r in conn.execute("PRAGMA table_info(crons)")}

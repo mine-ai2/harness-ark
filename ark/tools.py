@@ -3,12 +3,16 @@
 Tools are kwargs-style callables. Anything they need from the runtime (the agent
 they're running for, the session id, the DB connection, the live broker) comes
 via `current_context()` — a contextvar set by the runtime just before dispatch.
+
+A session may carry a tool policy (create-session metadata `tool_policy`) that
+turns built-ins off for its whole life — see "Per-session tool policy" below.
 """
 
 from __future__ import annotations
 
 import asyncio
 import fnmatch
+import json
 import os
 import signal
 import sqlite3
@@ -694,16 +698,23 @@ def _set_heartbeat(*, seconds: float | None) -> str:
     ctx = current_context()
     if seconds is None or float(seconds) <= 0:
         ctx.conn.execute(
-            "INSERT INTO agent_state(agent_name, heartbeat_seconds) VALUES (?, NULL) "
-            "ON CONFLICT(agent_name) DO UPDATE SET heartbeat_seconds = NULL",
+            "INSERT INTO agent_state(agent_name, heartbeat_seconds, heartbeat_tool_policy_json) "
+            "VALUES (?, NULL, NULL) "
+            "ON CONFLICT(agent_name) DO UPDATE SET heartbeat_seconds = NULL, "
+            "heartbeat_tool_policy_json = NULL",
             (ctx.agent.name,),
         )
         return f"heartbeat disabled for {ctx.agent.name}"
     s = int(seconds)
+    # The heartbeat this call turns on starts sessions under the calling
+    # session's tool policy (NULL = none), so a session with a policy cannot
+    # schedule its way out of it.
     ctx.conn.execute(
-        "INSERT INTO agent_state(agent_name, heartbeat_seconds) VALUES (?, ?) "
-        "ON CONFLICT(agent_name) DO UPDATE SET heartbeat_seconds = excluded.heartbeat_seconds",
-        (ctx.agent.name, s),
+        "INSERT INTO agent_state(agent_name, heartbeat_seconds, heartbeat_tool_policy_json) "
+        "VALUES (?, ?, ?) "
+        "ON CONFLICT(agent_name) DO UPDATE SET heartbeat_seconds = excluded.heartbeat_seconds, "
+        "heartbeat_tool_policy_json = excluded.heartbeat_tool_policy_json",
+        (ctx.agent.name, s, schedule_policy_json(ctx.metadata)),
     )
     return f"heartbeat set to {s}s for {ctx.agent.name}"
 
@@ -733,13 +744,20 @@ def _add_cron(
             )
     if max_tokens is not None and (not isinstance(max_tokens, int) or max_tokens <= 0):
         raise ToolError("max_tokens must be a positive integer if set")
+    # The cron carries the calling session's tool policy (NULL = none): every
+    # fire starts its session under it, so the prompt a restricted session
+    # wrote never runs with more built-ins than that session had.
     ctx.conn.execute(
-        "INSERT INTO crons(agent_name, id, expr, prompt, enabled, project_id, max_tokens) "
-        "VALUES (?,?,?,?,1,?,?) "
+        "INSERT INTO crons(agent_name, id, expr, prompt, enabled, project_id, max_tokens, "
+        "tool_policy_json) VALUES (?,?,?,?,1,?,?,?) "
         "ON CONFLICT(agent_name, id) DO UPDATE SET "
         "expr=excluded.expr, prompt=excluded.prompt, enabled=1, "
-        "project_id=excluded.project_id, max_tokens=excluded.max_tokens",
-        (ctx.agent.name, id, expr, prompt, project_id, max_tokens),
+        "project_id=excluded.project_id, max_tokens=excluded.max_tokens, "
+        "tool_policy_json=excluded.tool_policy_json",
+        (
+            ctx.agent.name, id, expr, prompt, project_id, max_tokens,
+            schedule_policy_json(ctx.metadata),
+        ),
     )
     proj_suffix = f" (project={project_id})" if project_id else ""
     budget_suffix = f" (max_tokens={max_tokens})" if max_tokens else ""
@@ -761,7 +779,7 @@ def _list_crons() -> str:
 
     ctx = current_context()
     rows = ctx.conn.execute(
-        "SELECT id, expr, prompt, project_id, max_tokens "
+        "SELECT id, expr, prompt, project_id, max_tokens, tool_policy_json "
         "FROM crons WHERE agent_name = ? AND enabled = 1 ORDER BY id",
         (ctx.agent.name,),
     ).fetchall()
@@ -777,8 +795,13 @@ def _list_crons() -> str:
             else:
                 proj_label = f" [project={r['project_id']} DELETED]"
         budget_label = f" [max_tokens={r['max_tokens']}]" if r["max_tokens"] else ""
+        policy = session_tool_policy(schedule_policy_metadata(r["tool_policy_json"]))
+        policy_label = (
+            f" [tool policy: {len(policy['builtins'])} built-in tools]"
+            if policy is not None else ""
+        )
         lines.append(
-            f"{r['id']}: {r['expr']}{proj_label}{budget_label} — {r['prompt'][:60]}"
+            f"{r['id']}: {r['expr']}{proj_label}{budget_label}{policy_label} — {r['prompt'][:60]}"
         )
     return "\n".join(lines)
 
@@ -887,6 +910,19 @@ def _post_to_session(*, session_id: str, body: str) -> str:
         raise ToolError(
             f"session {session_id} not found, or not owned by agent {ctx.agent.name}"
         )
+    # A session with a tool policy may write only into a session that can do
+    # no more than it can: the injected text lands in the target's history
+    # as an assistant turn, so posting into a wider session would let a
+    # restricted session steer tools it was denied.
+    own = session_builtins(ctx.metadata)
+    if own is not None:
+        target = session_builtins(runtime.session_metadata(ctx.conn, session_id))
+        if target is None or not target <= own:
+            raise ToolError(
+                "this session has a tool policy and can post only into a session "
+                f"whose built-in tools are no wider than its own; session {session_id} "
+                "is wider. Nothing was posted."
+            )
     msg = AssistantText(text=body, injected_from=ctx.session_id)
     row_id = runtime.append_message(ctx.conn, session_id, msg)
     broker.publish(
@@ -1580,14 +1616,152 @@ _register(
 
 
 # ---------------------------------------------------------------------------
+# Per-session tool policy
+# ---------------------------------------------------------------------------
+#
+# The creator of a session may restrict its BUILT-IN tools: create-session
+# metadata `"tool_policy": {"builtins": ["<name>", ...]}` is the complete list
+# of built-ins the session may use (an empty list = none). No `tool_policy`
+# key = no policy = every built-in, exactly as before.
+#
+# Enforced for the session's whole life, in two places, because a model can
+# call a tool it was never offered: `active_schemas` does not offer a
+# built-in that is off, and `execute` refuses to run one.
+#
+# - Skill and MCP tools are the deployer's per-agent choice and are not
+#   filtered — except that without `load_skill` nothing further can be
+#   loaded: the session's loaded set is ignored, only the agent's
+#   always-loaded skills / MCP servers stay.
+# - A built-in that is off stays off under that name: a skill tool with the
+#   same name does not take its place.
+# - The policy lives in the session's metadata, which nothing rewrites after
+#   creation. A fork copies it. A cron or heartbeat set by such a session
+#   stores it and starts its sessions under it (`schedule_policy_json`), and
+#   `post_to_session` refuses a target that can do more than the sender.
+# - A stored `tool_policy` that is not well-formed (written by an older
+#   harness, which stored metadata unchecked) allows NO built-in: the creator
+#   asked for a restriction, so the doubt is resolved towards less.
+
+TOOL_POLICY_KEY = "tool_policy"
+
+
+class ToolPolicyError(ValueError):
+    """A `tool_policy` the server refuses to store. The message is a plain
+    sentence, returned as the HTTP 400 detail."""
+
+
+def validate_tool_policy(raw: Any) -> dict:
+    """Check a create-session `tool_policy`. Returns the policy to store and
+    echo, `{"builtins": [...]}`, or raises ToolPolicyError. Nothing is
+    ignored or corrected: an unknown name or key is refused, so a typo can
+    neither widen nor narrow the session without the caller hearing of it."""
+    if not isinstance(raw, dict):
+        raise ToolPolicyError(
+            'tool_policy must be a JSON object like {"builtins": ["read_file"]}.'
+        )
+    extra = sorted(str(k) for k in raw if k != "builtins")
+    if extra:
+        raise ToolPolicyError(
+            f'tool_policy has an unknown key {extra[0]!r}; the only key is "builtins".'
+        )
+    if "builtins" not in raw:
+        raise ToolPolicyError(
+            'tool_policy needs a "builtins" list of the built-in tools this '
+            "session may use (an empty list turns every built-in tool off)."
+        )
+    names = raw["builtins"]
+    if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+        raise ToolPolicyError(
+            "tool_policy.builtins must be a list of built-in tool names."
+        )
+    unknown = sorted({n for n in names if n not in BUILTINS})
+    if unknown:
+        raise ToolPolicyError(
+            "tool_policy.builtins names "
+            + ("an unknown built-in tool: " if len(unknown) == 1 else "unknown built-in tools: ")
+            + ", ".join(repr(n) for n in unknown)
+            + ". The built-in tools are: " + ", ".join(BUILTINS) + "."
+        )
+    return {"builtins": list(names)}
+
+
+def _policy_names(metadata: dict | None) -> list[str] | None:
+    """The built-ins a session's stored metadata allows, in the creator's
+    order. None = no policy. A malformed stored policy = [] (fail closed);
+    a name this build does not have is dropped (it can match nothing)."""
+    if not isinstance(metadata, dict) or TOOL_POLICY_KEY not in metadata:
+        return None
+    policy = metadata[TOOL_POLICY_KEY]
+    if not isinstance(policy, dict) or set(policy) != {"builtins"}:
+        return []
+    names = policy["builtins"]
+    if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+        return []
+    return [n for n in names if n in BUILTINS]
+
+
+def session_builtins(metadata: dict | None) -> frozenset[str] | None:
+    """The set of built-ins a session may use, from its metadata; None when
+    the session has no tool policy (every built-in)."""
+    names = _policy_names(metadata)
+    return None if names is None else frozenset(names)
+
+
+def session_tool_policy(metadata: dict | None) -> dict | None:
+    """The policy as enforced, `{"builtins": [...]}`, for the create-session
+    response and GET /sessions/{sid}; None when the session has none."""
+    names = _policy_names(metadata)
+    return None if names is None else {"builtins": names}
+
+
+def schedule_policy_json(metadata: dict | None) -> str | None:
+    """What a cron / heartbeat set by a session stores (`crons.
+    tool_policy_json`, `agent_state.heartbeat_tool_policy_json`) so the
+    sessions it starts run under that session's policy. None = no policy."""
+    policy = session_tool_policy(metadata)
+    return None if policy is None else json.dumps(policy)
+
+
+def schedule_policy_metadata(raw: str | None) -> dict | None:
+    """Create-session metadata for a session a schedule starts: the stored
+    policy, or None when the schedule has none. An unreadable stored value
+    allows no built-in."""
+    if raw is None:
+        return None
+    try:
+        policy = json.loads(raw)
+    except ValueError:
+        policy = None
+    return {TOOL_POLICY_KEY: policy}
+
+
+def _loaded_for(loaded_skills: set[str], builtins: frozenset[str] | None) -> set[str]:
+    """The session-loaded skills / MCP servers that count: none when the
+    policy leaves `load_skill` off."""
+    if builtins is not None and "load_skill" not in builtins:
+        return set()
+    return loaded_skills
+
+
+# ---------------------------------------------------------------------------
 # Active-tool resolution + execution
 # ---------------------------------------------------------------------------
 
 
-def active_schemas(agent: "AgentConfig", loaded_skills: set[str]) -> list[ToolSchema]:
+def active_schemas(
+    agent: "AgentConfig",
+    loaded_skills: set[str],
+    builtins: frozenset[str] | None = None,
+) -> list[ToolSchema]:
+    """The tools offered to the model. `builtins` is the session's tool
+    policy (`session_builtins`): None offers every built-in."""
     from . import mcp, skills
 
-    schemas = [t.schema for t in BUILTINS.values()]
+    loaded_skills = _loaded_for(loaded_skills, builtins)
+    schemas = [
+        t.schema for name, t in BUILTINS.items()
+        if builtins is None or name in builtins
+    ]
 
     # Python skills — always-loaded + session-loaded.
     for skill_name in list(agent.always_loaded_skills) + sorted(loaded_skills):
@@ -1608,8 +1782,11 @@ def active_schemas(agent: "AgentConfig", loaded_skills: set[str]) -> list[ToolSc
             continue
         schemas.extend(srv.tools)
 
-    # Deduplicate by name, preserving first occurrence.
+    # Deduplicate by name, preserving first occurrence. A built-in the policy
+    # turned off is not replaced by a skill tool of the same name.
     seen: set[str] = set()
+    if builtins is not None:
+        seen.update(name for name in BUILTINS if name not in builtins)
     out: list[ToolSchema] = []
     for s in schemas:
         if s.name in seen:
@@ -1677,9 +1854,16 @@ async def execute(name: str, args: dict[str, Any], *, ctx: ToolContext) -> tuple
     compatibility with all existing callers (including every skill-
     testing seam).
     """
+    # The session's tool policy, checked here as well as in active_schemas:
+    # a model can call a tool it was not offered.
+    builtins = session_builtins(ctx.metadata)
+    if builtins is not None and name in BUILTINS and name not in builtins:
+        return f"`{name}` is turned off for this session.", True
+    loaded = _loaded_for(ctx.loaded_skills, builtins)
+
     # MCP-backed tools take a different path — no cwd change, no contextvar
     # (external process; no notion of Ark's current session).
-    mcp_target = _resolve_mcp(name, ctx.agent, ctx.loaded_skills)
+    mcp_target = _resolve_mcp(name, ctx.agent, loaded)
     if mcp_target is not None:
         from . import mcp as mcp_module
 
@@ -1694,7 +1878,7 @@ async def execute(name: str, args: dict[str, Any], *, ctx: ToolContext) -> tuple
         except mcp_module.MCPError as e:
             return str(e), True
 
-    fn, is_async = _resolve(name, ctx.agent, ctx.loaded_skills)
+    fn, is_async = _resolve(name, ctx.agent, loaded)
     if fn is None:
         return f"unknown tool: {name}", True
 

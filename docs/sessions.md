@@ -22,6 +22,7 @@ Body (optional): {
   "metadata"?: { ... }               // opaque server-only JSON object
 }
 → { "id": "<uuid>" }
+→ { "id": "<uuid>", "tool_policy": { "builtins": [...] } }   // when metadata.tool_policy was given
 ```
 
 Always creates a `conversational` session. If `context` is provided, it's
@@ -30,7 +31,8 @@ appended as the session's first `SessionContext` message — see
 provided, the session is bound to that project — see
 [projects.md § Binding a session to a project](projects.md#binding-a-session-to-a-project).
 If `metadata` is provided, it's stored server-side and made available to
-skills — see [Session metadata](#session-metadata) below.
+skills — see [Session metadata](#session-metadata) below. `metadata.tool_policy`
+restricts the session's built-in tools — see [Tool policy](#tool-policy).
 
 Empty or absent bodies are accepted (creates an empty session, no context).
 `Content-Type` of `application/json` is not strictly required for the empty
@@ -316,6 +318,8 @@ per-session capabilities the skill needs but the model must never see:
 - **Not surfaced by read APIs.** `GET /sessions`, `GET /sessions/{sid}`,
   `GET /agents/{name}/sessions/{sid}/history` all omit metadata. It
   exists only on the row and in `ToolContext.metadata` during a turn.
+  The one exception is `tool_policy`, which `GET /sessions/{sid}` reports
+  as enforced (see [Tool policy](#tool-policy)).
 - **Immutable within a session.** Set at creation; no update endpoint in
   v1. Rotating a callback secret today means starting a new session.
   (`PATCH /sessions/{sid}/metadata` is a natural follow-on if needed.)
@@ -328,6 +332,90 @@ per-session capabilities the skill needs but the model must never see:
 `ctx.metadata` is `{}` when nothing was supplied. Skills that expect
 specific keys should handle absence explicitly rather than relying on
 the caller.
+
+## Tool policy
+
+The creator of a session can restrict which **built-in** tools it may use,
+for the session's whole life. Meant for sessions that run without a person
+approving each step and read content the user did not write (an email, a
+web page): a prompt injection there must not reach `run_command`,
+`fetch_url`, `write_file`, the schedule tools or another session.
+
+```
+POST /agents/{name}/sessions
+Body: { "metadata": { "tool_policy": { "builtins": ["read_file", "list_files"] } } }
+→ { "id": "<uuid>", "tool_policy": { "builtins": ["read_file", "list_files"] } }
+```
+
+`builtins` is the **complete** list of built-in tools the session may use.
+An empty list means none. No `tool_policy` key means no policy: every
+built-in, exactly as before.
+
+**Validation.** `tool_policy` must be an object whose only key is
+`builtins`, a list of built-in tool names. Anything else is a `400` whose
+`detail` is a plain sentence — an unknown name is refused, never ignored,
+so a typo cannot silently widen or narrow the session. The built-in names
+(the 400 for an unknown one lists them): `read_file`, `write_file`,
+`list_files`, `run_command`, `search_web`, `fetch_url`, `set_heartbeat`,
+`add_cron`, `remove_cron`, `list_crons`, `list_my_sessions`,
+`post_to_session`, `get_current_time`, `get_current_session_info`,
+`get_project_info`, `list_projects`, `list_uploads`, `share_with_client`,
+`view_media`, `list_skills`, `load_skill`.
+
+**Enforcement.**
+
+- A built-in that is not listed is **not offered** to the model and is
+  **refused if called** anyway, with the tool error
+  `` `run_command` is turned off for this session. ``
+- Skill tools and MCP tools are not affected — those are the deployer's
+  per-agent configuration. One exception: without `load_skill`, nothing
+  further can be loaded in the session; only the agent's
+  `always_loaded_skills` / `always_loaded_mcp_servers` are available.
+- A built-in that is off stays off under its name: a skill tool with the
+  same name does not replace it.
+- The policy cannot be changed after creation. Session metadata is written
+  once, at create; rewind, compaction, context and project changes do not
+  touch it.
+- **Fork** copies it: the new session has exactly the parent's policy (the
+  fork response carries `tool_policy` too). There is no way to pass a
+  different one.
+- **Schedules inherit it.** A cron made with `add_cron`, or a heartbeat
+  turned on with `set_heartbeat`, by a session that has a policy stores
+  that policy, and every session the schedule starts is created under it —
+  so the prompt a restricted session wrote never runs with more built-ins
+  than that session had. Editing such a cron over REST
+  (`PUT /agents/{name}/crons/{id}`) keeps the policy; delete and re-create
+  it to lift it. Changing the heartbeat interval over REST keeps it;
+  turning the heartbeat off clears it. `add_cron` / `set_heartbeat` from a
+  session without a policy store none. `GET /agents/{name}/crons` and
+  `GET /agents/{name}` show `tool_policy` on such a cron, and
+  `heartbeat_tool_policy` on such a heartbeat.
+- **`post_to_session`** from a session with a policy is refused unless the
+  target session has a policy whose built-ins are all in the sender's own
+  list. The injected text becomes an assistant turn in the target's
+  history, so posting into a session that can do more would be a way
+  around the policy.
+
+**Acknowledgement.** A harness that does not know `tool_policy` stores the
+key and ignores it. To tell the two apart:
+
+- the create response carries `"tool_policy": {"builtins": [...]}` — the
+  enforced list — when one was given;
+- `GET /sessions/{sid}` carries the same field for such a session;
+- `GET /health` lists `tool_policy` in `features`.
+
+A client that needs the restriction should refuse to run the session when
+the create response has no `tool_policy`.
+
+**What it does not do.** The policy selects built-ins; it does not confine
+the ones it allows. `read_file`, `list_files` and `view_media` read any path
+the server's user can read (including `$ARK_HOME/config.json`, which holds
+the bearer token and provider keys), `write_file` writes anywhere outside
+other agents' workspaces, and `run_command` is a shell — a session allowed
+`run_command` or `write_file` is not restricted in any real sense. A
+session whose stored `tool_policy` is not well-formed (possible only for a
+session created by an older harness, which stored metadata unchecked) gets
+no built-in at all.
 
 ## Date markers
 
@@ -1161,14 +1249,16 @@ compactions.
 An agent can inject a message into another of its own sessions via the
 built-in `post_to_session` tool. The receiving session records the message
 in history and pushes a `file_available`-style `injected_message` event to
-any connected WS clients. See [design/design.md §8](../design/design.md) for
+any connected WS clients. A session with a [tool policy](#tool-policy) can
+post only into a session that can do no more than it can. See [design/design.md §8](../design/design.md) for
 the rationale; the implementation lives in [ark/broker.py](../ark/broker.py)
 and the `post_to_session` tool in [ark/tools.py](../ark/tools.py).
 
 ## Advisory model/effort overrides
 
 Three session-create metadata keys get runtime meaning (everything else in
-`metadata` stays opaque, surfaced to skills only):
+`metadata` stays opaque, surfaced to skills only — apart from
+[`tool_policy`](#tool-policy), which is enforced rather than advisory):
 
 ```json
 { "metadata": { "model": "moonshotai/kimi-k3", "effort": "high", "max_iterations": 48 } }
@@ -1205,7 +1295,8 @@ GET /agents/{name}/crons/{cron_id}/sessions[?limit] # fires of a specific cron
 ```
 
 The metadata endpoint returns `{id, agent_name, kind, created_at, ended_at,
-project_id, cron_id, cron_prompt?}`. `cron_prompt` is present only when the
+project_id, cron_id, cron_prompt?, tool_policy?}` (`tool_policy` only for a
+session that has a [tool policy](#tool-policy)). `cron_prompt` is present only when the
 session is a cron fire — it's the prompt from the cron entry at the time the
 fire was rendered, which makes transcripts self-explanatory.
 

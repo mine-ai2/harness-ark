@@ -85,7 +85,9 @@ def test_readiness_endpoint(ark_home, tmp_path):
     assert body["view_media"] == {"pdf": True, "pdf_enabled": True}
     features = client.get("/health").json()["features"]
     assert "view_media_pdf" in features and "agent_toolchain" in features
-    assert server.HEALTH_FEATURES[-2:] == ("view_media_pdf", "agent_toolchain")
+    # Append-only: the pair stays together, in order, wherever later entries land.
+    at = server.HEALTH_FEATURES.index("view_media_pdf")
+    assert server.HEALTH_FEATURES[at:at + 2] == ("view_media_pdf", "agent_toolchain")
 
 
 def test_readiness_endpoint_without_toolchain(ark_home, tmp_path):

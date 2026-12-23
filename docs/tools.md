@@ -4,6 +4,9 @@ The built-in tool list is in [design/design.md](../design/design.md) §"Built-in
 tools"; tool configuration (search, fetch) is in [config.md](config.md). This
 page documents the rules a built-in tool enforces on its own input.
 
+Which built-ins a session may use at all can be restricted per session, at
+create time: see [sessions.md § Tool policy](sessions.md#tool-policy).
+
 ## `run_command`
 
 `run_command(command, timeout_seconds=60)` runs `command` through the shell

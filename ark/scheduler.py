@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 
 from croniter import croniter
 
-from . import paths, runtime
+from . import paths, runtime, tools
 from .config import Config
 
 
@@ -86,8 +86,8 @@ class Scheduler:
 
         # crons
         rows = self.conn.execute(
-            "SELECT agent_name, id, expr, prompt, project_id, max_tokens "
-            "FROM crons WHERE enabled = 1"
+            "SELECT agent_name, id, expr, prompt, project_id, max_tokens, "
+            "tool_policy_json FROM crons WHERE enabled = 1"
         ).fetchall()
         now_dt = datetime.fromtimestamp(now, tz=timezone.utc)
         for row in rows:
@@ -104,10 +104,14 @@ class Scheduler:
                 continue
             if now_dt >= next_dt:
                 self.last_cron[key] = now
+                # The policy travels with the prompt from this one row read:
+                # a fire never pairs a restricted session's prompt with a
+                # later, wider state of the cron.
                 asyncio.create_task(
                     self._fire_cron(
                         row["agent_name"], row["id"], row["prompt"],
                         row["project_id"], row["max_tokens"],
+                        tool_policy_json=row["tool_policy_json"],
                     )
                 )
 
@@ -130,11 +134,20 @@ class Scheduler:
             if prompt_path.exists()
             else "This is your scheduled heartbeat. Check on anything that needs attention."
         )
-        await self._drive(agent_name, "heartbeat", prompt)
+        # A heartbeat turned on by a session with a tool policy runs under it.
+        row = self.conn.execute(
+            "SELECT heartbeat_tool_policy_json FROM agent_state WHERE agent_name = ?",
+            (agent_name,),
+        ).fetchone()
+        await self._drive(
+            agent_name, "heartbeat", prompt,
+            tool_policy_json=row["heartbeat_tool_policy_json"] if row else None,
+        )
 
     async def _fire_cron(
         self, agent_name: str, cron_id: str, prompt: str,
         project_id: str | None, max_tokens: int | None = None,
+        tool_policy_json: str | None = None,
     ) -> None:
         # If the cron was bound to a project that has since been soft-deleted,
         # warn but still fire — the session just runs project-less. Matches
@@ -155,6 +168,7 @@ class Scheduler:
         await self._drive(
             agent_name, "cron", prompt,
             cron_id=cron_id, project_id=project_id, max_tokens=max_tokens,
+            tool_policy_json=tool_policy_json,
         )
 
     async def _drive(
@@ -165,12 +179,16 @@ class Scheduler:
         cron_id: str | None = None,
         project_id: str | None = None,
         max_tokens: int | None = None,
+        tool_policy_json: str | None = None,
     ) -> None:
         agent = self.config.agents.get(agent_name)
         if agent is None:
             return
+        # `tool_policy_json` is the tool policy of the session that set this
+        # schedule (None = none): the session it starts inherits it.
         sid = runtime.create_session(
-            self.conn, agent_name, kind=kind, cron_id=cron_id, project_id=project_id
+            self.conn, agent_name, kind=kind, cron_id=cron_id, project_id=project_id,
+            metadata=tools.schedule_policy_metadata(tool_policy_json),
         )
         try:
             # run_and_publish routes events through the broker so connected

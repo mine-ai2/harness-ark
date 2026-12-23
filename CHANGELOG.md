@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased — per-session tool policy
+
+- **`metadata.tool_policy` on session create.** `{"tool_policy":
+  {"builtins": ["<name>", …]}}` is the complete list of built-in tools the
+  session may use (an empty list: none; no key: unchanged). Validated — an
+  unknown name, a non-list or an extra key is a `400` with a plain sentence.
+- **Enforced for the session's life.** A built-in that is off is not offered
+  to the model (`tools.active_schemas`) and is refused if called
+  (`tools.execute`: "`run_command` is turned off for this session."). Skill
+  and MCP tools are not filtered, except that without `load_skill` nothing
+  further can be loaded. Fork copies the policy; rewind, compaction, context
+  and project changes do not touch it.
+- **Schedules inherit it.** `add_cron` / `set_heartbeat` from a session with
+  a policy store it (`crons.tool_policy_json`,
+  `agent_state.heartbeat_tool_policy_json`, migration 8) and the sessions the
+  schedule starts are created under it. A REST edit of such a cron keeps the
+  policy; turning the heartbeat off clears it. `post_to_session` from a
+  session with a policy is refused unless the target's built-ins are within
+  the sender's.
+- **Acknowledged.** The create response and `GET /sessions/{sid}` carry
+  `tool_policy` (the enforced list) for such a session, the fork response
+  too, and `/health` adds `tool_policy` to `features` — a harness without it
+  stores the key and ignores it. `GET /agents/{name}` and
+  `GET /agents/{name}/crons` show the policy a cron / heartbeat carries.
+- Sessions without a policy, and crons / heartbeats set by them, behave as
+  before. No new dependency. Docs: `docs/sessions.md` § Tool policy.
+
 ## Unreleased — PDF pages in view_media + agent toolchain (Talos review 2026-12)
 
 - **`view_media` reads PDFs as pages.** With `tools.view_media.pdf: true`

@@ -26,11 +26,12 @@ opener (the next turn writes its own). Uploads, context blocks and project
 changes after the cut stay — they describe files and bindings that still
 exist — and keep their ids and their order. Loaded skills are reset.
 
-**Fork** creates a new session (same agent, kind, project and metadata)
-whose history is a copy of every row up to the end of the anchored turn
-(or the whole session, with no anchor), plus every context block written
-after that point (context is timeless). Copies get new ids; ``seq`` is
-renumbered from 0; ``created_at`` is kept so date markers stay right.
+**Fork** creates a new session (same agent, kind, project and metadata —
+so the same tool policy, never a wider one) whose history is a copy of
+every row up to the end of the anchored turn (or the whole session, with no
+anchor), plus every context block written after that point (context is
+timeless). Copies get new ids; ``seq`` is renumbered from 0; ``created_at``
+is kept so date markers stay right.
 
 Both refuse while the affected turn is running. The read and the writes run
 in one ``BEGIN IMMEDIATE`` transaction with no ``await`` inside, so on the
@@ -46,7 +47,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Iterator
 
-from . import runtime
+from . import runtime, tools
 
 # Rows a turn writes after its opener. Everything else found between two
 # openers was written between turns.
@@ -306,7 +307,9 @@ def fork(
     user rows (old → new), so a client that keeps its own copy of the
     transcript under new ids can anchor the fork's turns with them.
 
-    Returns ``{id, forked_from, copied, first_id, last_id, through_seq}``.
+    Returns ``{id, forked_from, copied, first_id, last_id, through_seq}``,
+    plus ``tool_policy`` (the policy the fork inherited, as enforced) when
+    the source session has one.
     """
 
     remap = remap_client_message_ids or {}
@@ -337,6 +340,8 @@ def fork(
             end = _turn_end(rows, idx)
         picked = rows[: end + 1] + [r for r in rows[end + 1:] if r.role == "session_context"]
 
+        # The whole metadata object is copied, tool policy included: there is
+        # no way to pass a different one, so a fork is never wider.
         metadata = json.loads(src["metadata_json"]) if src["metadata_json"] else None
         new_id = runtime.create_session(
             conn,
@@ -344,6 +349,9 @@ def fork(
             src["kind"],
             project_id=src["project_id"],
             metadata=metadata if isinstance(metadata, dict) else None,
+        )
+        tool_policy = tools.session_tool_policy(
+            metadata if isinstance(metadata, dict) else None
         )
         ids: list[int] = []
         for seq, r in enumerate(picked):
@@ -358,7 +366,7 @@ def fork(
                 (new_id, seq, r.role, content_json, r.created_at),
             )
             ids.append(int(cur.lastrowid))
-    return {
+    result = {
         "id": new_id,
         "forked_from": session_id,
         "copied": len(ids),
@@ -366,3 +374,6 @@ def fork(
         "last_id": ids[-1] if ids else None,
         "through_seq": rows[end].seq if end >= 0 else None,
     }
+    if tool_policy is not None:
+        result["tool_policy"] = tool_policy
+    return result
